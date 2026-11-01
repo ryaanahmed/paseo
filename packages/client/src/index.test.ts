@@ -2077,3 +2077,71 @@ test("runtime retirement checks host capability before sending and preserves exa
   await expect(retiring).resolves.toEqual(result);
   await client.close();
 });
+
+test("settled worker archive gates by capability and returns exact identity receipts", async () => {
+  const input = {
+    workspaceId: "worker-workspace",
+    agentId: "worker",
+    parentAgentId: "parent",
+    cwd: "/repo",
+    clientMessageId: "message",
+    turnId: "turn",
+    executionId: "execution",
+  };
+  const old = await connectClient({});
+  expect(old.client.workspaces.supportsSettledWorkerArchive()).toBe(false);
+  expect(() => old.client.workspaces.archiveSettledWorker(input)).toThrow(
+    "settled_worker_archive_unavailable",
+  );
+  expect(old.ws.sent).toHaveLength(1);
+  await old.client.close();
+  FakeWebSocket.instances.length = 0;
+
+  const { client, ws } = await connectClient({ settledWorkerArchive: true });
+  expect(client.workspaces.supportsSettledWorkerArchive()).toBe(true);
+  const inspecting = client.workspaces.inspectSettledWorkerArchive(input);
+  const inspectRequest = parseSentSessionMessage(ws.sent.at(-1));
+  expect(inspectRequest).toMatchObject({
+    type: "workspace.settled_worker_archive.inspect.request",
+    ...input,
+  });
+  ws.message(
+    sessionMessage({
+      type: "workspace.settled_worker_archive.inspect.response",
+      payload: {
+        requestId: inspectRequest.requestId,
+        workspaceId: input.workspaceId,
+        agentId: input.agentId,
+        executionId: input.executionId,
+        eligible: true,
+        error: null,
+      },
+    }),
+  );
+  await expect(inspecting).resolves.toMatchObject({
+    eligible: true,
+    executionId: input.executionId,
+  });
+
+  const archiving = client.workspaces.archiveSettledWorker(input);
+  const archiveRequest = parseSentSessionMessage(ws.sent.at(-1));
+  ws.message(
+    sessionMessage({
+      type: "workspace.settled_worker_archive.response",
+      payload: {
+        requestId: archiveRequest.requestId,
+        workspaceId: input.workspaceId,
+        agentId: input.agentId,
+        executionId: input.executionId,
+        archived: true,
+        archivedAt: "2026-11-01T00:00:00.000Z",
+        error: null,
+      },
+    }),
+  );
+  await expect(archiving).resolves.toMatchObject({
+    archived: true,
+    executionId: input.executionId,
+  });
+  await client.close();
+});

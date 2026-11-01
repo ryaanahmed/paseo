@@ -7,6 +7,7 @@ import type {
   AgentRuntimeRetireInput,
   AgentRuntimeRetireResult,
 } from "@getpaseo/protocol/agent-execution";
+import type { SettledWorkerArchiveInput } from "@getpaseo/protocol/messages";
 import { AgentExecutionStore } from "./agent-execution-store.js";
 import {
   AgentMessageQueue,
@@ -789,6 +790,9 @@ export class AgentManager {
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
+  private readonly workspaceRegistrationTasks = new Map<string, Set<Promise<void>>>();
+  private readonly archivingWorkerWorkspaces = new Set<string>();
+  private readonly archivingWorkers = new Set<string>();
   private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
   private readonly reloadedSessionCloses = new WeakMap<AgentSession, Promise<void>>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
@@ -908,6 +912,7 @@ export class AgentManager {
   }
 
   private async queuedMessageRecipient(agentId: string): Promise<"idle" | "busy" | "unavailable"> {
+    if (this.archivingWorkers.has(agentId)) return "unavailable";
     const record = await this.registry?.get(agentId);
     if (!record || record.archivedAt) return "unavailable";
     const agent = this.getAgent(agentId);
@@ -1524,7 +1529,11 @@ export class AgentManager {
     agentId: string | undefined,
     options: CreateAgentOptions,
   ): Promise<ManagedAgent> {
-    return this.trackAgentRegistrationOperation(this.createAgentInternal(config, agentId, options));
+    this.assertWorkerWorkspaceAdmission(options.workspaceId);
+    return this.trackAgentRegistrationOperation(
+      this.createAgentInternal(config, agentId, options),
+      options.workspaceId,
+    );
   }
 
   private async createAgentInternal(
@@ -1611,6 +1620,7 @@ export class AgentManager {
     },
     resumeOptions?: AgentResumeSessionOptions,
   ): Promise<ManagedAgent> {
+    this.assertWorkerWorkspaceAdmission(options?.workspaceId);
     const resolvedAgentId = validateAgentId(
       agentId ?? this.idFactory(),
       "resumeAgentFromPersistence",
@@ -1625,6 +1635,7 @@ export class AgentManager {
           resumeOptions,
         ),
       ),
+      options?.workspaceId,
     );
   }
 
@@ -1717,7 +1728,11 @@ export class AgentManager {
     workspaceId: string;
     labels?: Record<string, string>;
   }): Promise<ManagedAgent> {
-    return this.trackAgentRegistrationOperation(this.importProviderSessionInternal(input));
+    this.assertWorkerWorkspaceAdmission(input.workspaceId);
+    return this.trackAgentRegistrationOperation(
+      this.importProviderSessionInternal(input),
+      input.workspaceId,
+    );
   }
 
   private async importProviderSessionInternal(input: {
@@ -2105,6 +2120,62 @@ export class AgentManager {
           };
         } finally {
           this.retiringRuntimes.delete(agentId);
+        }
+      }),
+    );
+  }
+
+  async runSettledWorkerArchive(
+    expected: SettledWorkerArchiveInput,
+    validateWorkspace: () => Promise<string | null>,
+    commit?: (archivedAt: string) => Promise<void>,
+  ): Promise<{ eligible: boolean; reason?: string; archivedAt?: string }> {
+    return this.runLifecycleMutation(expected.agentId, () =>
+      this.runForegroundMutation(expected.agentId, async () => {
+        // Registration is blocked by the caller's workspace gate. This agent gate
+        // blocks direct sends while evidence and native archive await I/O.
+        if (commit) this.archivingWorkers.add(expected.agentId);
+        try {
+          await this.drainSessionEvents(expected.agentId);
+          let record: Awaited<ReturnType<AgentStorage["get"]>>;
+          try {
+            ({ record } = await this.verifyRetirementIdentity(expected.agentId, {
+              executionId: expected.executionId,
+              clientMessageId: expected.clientMessageId,
+              turnId: expected.turnId,
+              parentAgentId: expected.parentAgentId,
+              cwd: expected.cwd,
+            }));
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : "execution_changed";
+            return { eligible: false, reason };
+          }
+          if (record.workspaceId !== expected.workspaceId || record.internal) {
+            return { eligible: false, reason: "worker_identity_changed" };
+          }
+          await this.messageQueue?.initialize();
+          await this.messageQueue?.flush();
+          const agent = this.agents.get(expected.agentId);
+          if (
+            this.messageQueue?.hasPending(expected.agentId) ||
+            this.hasInFlightRun(expected.agentId) ||
+            this.providerSubagents
+              .list(expected.agentId)
+              .some((child) => child.status === "running")
+          ) {
+            return { eligible: false, reason: "worker_busy" };
+          }
+          const workspaceReason = await validateWorkspace();
+          if (workspaceReason) return { eligible: false, reason: workspaceReason };
+          if (agent) return { eligible: false, reason: "worker_runtime_loaded" };
+          if (!commit) return { eligible: true };
+
+          const archivedAt = record.archivedAt ?? new Date().toISOString();
+          if (!record.archivedAt) await this.archiveSnapshotUnlocked(expected.agentId, archivedAt);
+          await commit(archivedAt);
+          return { eligible: true, archivedAt };
+        } finally {
+          if (commit) this.archivingWorkers.delete(expected.agentId);
         }
       }),
     );
@@ -2829,7 +2900,8 @@ export class AgentManager {
    * broadcast like normal timeline events.
    */
   tryRunOutOfBand(agentId: string, prompt: AgentPromptInput, options?: AgentRunOptions): boolean {
-    if (this.retiringRuntimes.has(agentId)) throw new Error("agent_runtime_retiring");
+    if (this.retiringRuntimes.has(agentId) || this.archivingWorkers.has(agentId))
+      throw new Error("agent_runtime_retiring");
     const agent = this.requireSessionAgent(agentId);
     const handler = agent.session.tryHandleOutOfBand?.(prompt);
     if (!handler) {
@@ -3021,7 +3093,8 @@ export class AgentManager {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.retiringRuntimes.has(agentId)) throw new Error("agent_runtime_retiring");
+    if (this.retiringRuntimes.has(agentId) || this.archivingWorkers.has(agentId))
+      throw new Error("agent_runtime_retiring");
     const existingAgent = this.requireSessionAgent(agentId);
     this.logger.trace(
       {
@@ -5570,17 +5643,44 @@ export class AgentManager {
     });
   }
 
-  private trackAgentRegistrationOperation<T>(result: Promise<T>): Promise<T> {
+  private assertWorkerWorkspaceAdmission(workspaceId?: string): void {
+    if (workspaceId && this.archivingWorkerWorkspaces.has(workspaceId)) {
+      throw new Error("settled_worker_archive_in_progress");
+    }
+  }
+
+  beginSettledWorkerWorkspaceArchive(workspaceId: string): (() => void) | null {
+    if (this.archivingWorkerWorkspaces.has(workspaceId)) return null;
+    this.archivingWorkerWorkspaces.add(workspaceId);
+    if (this.workspaceRegistrationTasks.get(workspaceId)?.size) {
+      this.archivingWorkerWorkspaces.delete(workspaceId);
+      return null;
+    }
+    return () => this.archivingWorkerWorkspaces.delete(workspaceId);
+  }
+
+  private trackAgentRegistrationOperation<T>(result: Promise<T>, workspaceId?: string): Promise<T> {
     const settled = result.then(
       () => undefined,
       () => undefined,
     );
     this.agentRegistrationTasks.add(settled);
-    void settled.then(() => {
+    if (workspaceId) {
+      let tasks = this.workspaceRegistrationTasks.get(workspaceId);
+      if (!tasks) {
+        tasks = new Set();
+        this.workspaceRegistrationTasks.set(workspaceId, tasks);
+      }
+      tasks.add(settled);
+    }
+    return result.finally(() => {
       this.agentRegistrationTasks.delete(settled);
-      return undefined;
+      if (workspaceId) {
+        const tasks = this.workspaceRegistrationTasks.get(workspaceId);
+        tasks?.delete(settled);
+        if (tasks?.size === 0) this.workspaceRegistrationTasks.delete(workspaceId);
+      }
     });
-    return result;
   }
 
   /**

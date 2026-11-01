@@ -8,6 +8,7 @@ import type {
   SessionEventSubscription,
   UsageReportEntry,
   ProviderUsage,
+  SettledWorkerArchiveInput,
 } from "@getpaseo/protocol/messages";
 import { relative } from "node:path";
 import { isAbsolute } from "node:path";
@@ -2995,6 +2996,10 @@ export class Session {
         return this.handleProjectGithubCloneRequest(msg);
       case "archive_workspace_request":
         return this.handleArchiveWorkspaceRequest(msg);
+      case "workspace.settled_worker_archive.inspect.request":
+        return this.handleSettledWorkerArchiveRequest(msg, false);
+      case "workspace.settled_worker_archive.request":
+        return this.handleSettledWorkerArchiveRequest(msg, true);
       case "project.remove.request":
         return this.handleProjectRemoveRequest(msg);
       case "workspace.title.set.request":
@@ -7501,6 +7506,158 @@ export class Session {
       },
       request,
     );
+  }
+
+  private async validateSettledWorkerWorkspace(
+    expected: SettledWorkerArchiveInput,
+  ): Promise<string | null> {
+    const workspace = await this.workspaceRegistry.get(expected.workspaceId);
+    if (!workspace || !workspace.background || workspace.cwd !== expected.cwd) {
+      return "workspace_identity_changed";
+    }
+    if (workspace.isPaseoOwnedWorktree) return "workspace_owned";
+    const storedAgents = await this.agentStorage.list();
+    if (
+      storedAgents.some(
+        (agent) =>
+          (agent.workspaceId === expected.workspaceId && agent.id !== expected.agentId) ||
+          getParentAgentIdFromLabels(agent.labels) === expected.agentId,
+      ) ||
+      this.agentManager
+        .listAgents({ includeInternal: true })
+        .some(
+          (agent) =>
+            (agent.workspaceId === expected.workspaceId && agent.id !== expected.agentId) ||
+            getParentAgentIdFromLabels(agent.labels) === expected.agentId,
+        )
+    ) {
+      return "workspace_not_singleton";
+    }
+    if (this.workspaceSetupRuntime.isRunning(expected.workspaceId))
+      return "workspace_setup_running";
+    if (
+      this.scriptRuntimeStore
+        ?.listForWorkspace(expected.workspaceId)
+        .some((script) => script.lifecycle === "running")
+    ) {
+      return "workspace_script_running";
+    }
+    if (
+      (
+        await this.terminalManager?.getTerminals(expected.cwd, {
+          workspaceId: expected.workspaceId,
+        })
+      )?.length
+    ) {
+      return "workspace_has_terminals";
+    }
+    return null;
+  }
+
+  private async handleSettledWorkerArchiveRequest(
+    request: Extract<
+      SessionInboundMessage,
+      {
+        type:
+          | "workspace.settled_worker_archive.inspect.request"
+          | "workspace.settled_worker_archive.request";
+      }
+    >,
+    archive: boolean,
+  ): Promise<void> {
+    const expected = {
+      workspaceId: request.workspaceId,
+      agentId: request.agentId,
+      parentAgentId: request.parentAgentId,
+      cwd: request.cwd,
+      clientMessageId: request.clientMessageId,
+      turnId: request.turnId,
+      executionId: request.executionId,
+    };
+    let releaseSetup: (() => void) | null = null;
+    let releaseTerminals: (() => void) | null = null;
+    let releaseWorkspace: (() => void) | null = null;
+    try {
+      if (archive) {
+        // Admission order is setup, terminals, workspace registration, then
+        // agent lifecycle/foreground. Release in reverse order below.
+        releaseSetup = this.workspaceSetupRuntime.beginSettledWorkerArchive(expected.workspaceId);
+        if (releaseSetup) {
+          releaseTerminals =
+            this.terminalManager?.beginSettledWorkerArchive(expected.workspaceId) ?? (() => {});
+        }
+        if (releaseSetup && releaseTerminals) {
+          releaseWorkspace = this.agentManager.beginSettledWorkerWorkspaceArchive(
+            expected.workspaceId,
+          );
+        }
+      }
+      const result =
+        archive && (!releaseSetup || !releaseTerminals || !releaseWorkspace)
+          ? { eligible: false, reason: "workspace_busy" }
+          : await this.agentManager.runSettledWorkerArchive(
+              expected,
+              () => this.validateSettledWorkerWorkspace(expected),
+              archive
+                ? async (archivedAt) => {
+                    const workspace = await this.workspaceRegistry.get(expected.workspaceId);
+                    if (!workspace?.archivedAt) {
+                      const archived = await archivePersistedWorkspaceRecord({
+                        workspaceId: expected.workspaceId,
+                        archivedAt,
+                        workspaceRegistry: this.workspaceRegistry,
+                      });
+                      if (!archived) throw new Error("workspace_identity_changed");
+                    }
+                    await this.emitWorkspaceUpdatesForWorkspaceIds([expected.workspaceId]);
+                  }
+                : undefined,
+            );
+      this.emitSettledWorkerArchiveOutcome(request, archive, result, null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.emitSettledWorkerArchiveOutcome(request, archive, { eligible: false }, message);
+    } finally {
+      releaseWorkspace?.();
+      releaseTerminals?.();
+      releaseSetup?.();
+    }
+  }
+
+  private emitSettledWorkerArchiveOutcome(
+    request: SettledWorkerArchiveInput & { requestId: string },
+    archive: boolean,
+    result: { eligible: boolean; reason?: string; archivedAt?: string },
+    error: string | null,
+  ): void {
+    const identity = {
+      requestId: request.requestId,
+      workspaceId: request.workspaceId,
+      agentId: request.agentId,
+      executionId: request.executionId,
+    };
+    if (archive) {
+      this.emit({
+        type: "workspace.settled_worker_archive.response",
+        payload: {
+          ...identity,
+          archived: result.eligible,
+          ...(result.archivedAt ? { archivedAt: result.archivedAt } : {}),
+          ...(result.reason ? { reason: result.reason } : {}),
+          error,
+        },
+      });
+      return;
+    }
+    this.emit({
+      type: "workspace.settled_worker_archive.inspect.response",
+      payload: {
+        ...identity,
+        eligible: result.eligible,
+        ...(result.reason ? { reason: result.reason } : {}),
+        error,
+      },
+    });
   }
 
   private async handleArchiveWorkspaceRequest(

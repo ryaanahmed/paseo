@@ -10,7 +10,7 @@ import { AgentExecutionStore } from "./agent-execution-store.js";
 import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import { expect, test, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -12511,7 +12511,10 @@ test("role snapshot survives reload and restart and cannot be added by resume ov
   }
 });
 
-async function retirementFixture(release: () => Promise<void> = async () => {}) {
+async function retirementFixture(
+  release: () => Promise<void> = async () => {},
+  workspaceId?: string,
+) {
   const directory = mkdtempSync(join(tmpdir(), "paseo-retirement-"));
   const registry = new AgentStorage(join(directory, "agents"), logger);
   const executionStore = new AgentExecutionStore(join(directory, "executions"));
@@ -12549,7 +12552,7 @@ async function retirementFixture(release: () => Promise<void> = async () => {}) 
     },
   });
   const agent = await manager.createAgent({ provider: "codex", cwd: directory }, undefined, {
-    workspaceId: undefined,
+    workspaceId,
     labels: { [PARENT_AGENT_ID_LABEL]: "coordinator", custom: "retained" },
   });
   const execution = {
@@ -12600,6 +12603,104 @@ async function retirementFixture(release: () => Promise<void> = async () => {}) 
     },
   };
 }
+
+test("settled worker archive preserves the exact execution and source after runtime retirement", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const input = {
+    ...f.expected,
+    workspaceId: "worker-workspace",
+    agentId: f.agent.id,
+    clientMessageId: f.expected.clientMessageId!,
+  };
+  try {
+    expect(await f.manager.runSettledWorkerArchive(input, async () => null)).toMatchObject({
+      eligible: false,
+      reason: "worker_runtime_loaded",
+    });
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    const result = await f.manager.runSettledWorkerArchive(
+      input,
+      async () => null,
+      async () => {},
+    );
+    expect(result).toMatchObject({ eligible: true, archivedAt: expect.any(String) });
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBe(result.archivedAt);
+    expect(
+      await f.executionStore.get(f.agent.id, {
+        kind: "execution",
+        executionId: input.executionId,
+      }),
+    ).toEqual(f.execution);
+    expect(existsSync(f.expected.cwd)).toBe(true);
+    expect(
+      await f.manager.runSettledWorkerArchive(
+        input,
+        async () => null,
+        async () => {},
+      ),
+    ).toEqual(result);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive refuses a changed latest execution without archiving", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    await f.executionStore.create({
+      ...f.execution,
+      executionId: "newer-execution",
+      startedAt: "2026-10-29T00:02:00.000Z",
+    });
+    const commit = vi.fn();
+    expect(
+      await f.manager.runSettledWorkerArchive(
+        {
+          ...f.expected,
+          workspaceId: "worker-workspace",
+          agentId: f.agent.id,
+          clientMessageId: f.expected.clientMessageId!,
+        },
+        async () => null,
+        commit,
+      ),
+    ).toMatchObject({ eligible: false, reason: "agent_runtime_retirement_execution_changed" });
+    expect(commit).not.toHaveBeenCalled();
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBeUndefined();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("settled workspace archive refuses overlapping agent registration", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const proceed = deferred<void>();
+  try {
+    vi.spyOn(f.client, "createSession").mockImplementation(async (config) => {
+      await proceed.promise;
+      return new TestAgentSession(config);
+    });
+    const creating = f.manager.createAgent({ provider: "codex", cwd: f.expected.cwd }, undefined, {
+      workspaceId: "worker-workspace",
+    });
+    expect(f.manager.beginSettledWorkerWorkspaceArchive("worker-workspace")).toBeNull();
+    proceed.resolve();
+    const other = await creating;
+    const release = f.manager.beginSettledWorkerWorkspaceArchive("worker-workspace");
+    expect(release).toBeTypeOf("function");
+    expect(() =>
+      f.manager.createAgent({ provider: "codex", cwd: f.expected.cwd }, undefined, {
+        workspaceId: "worker-workspace",
+      }),
+    ).toThrow("settled_worker_archive_in_progress");
+    release?.();
+    await f.manager.closeAgent(other.id);
+  } finally {
+    proceed.resolve();
+    await f.cleanup();
+  }
+});
 
 test("runtime retirement preserves exact outcomes, parentage and history while cold send can reload", async () => {
   const f = await retirementFixture();

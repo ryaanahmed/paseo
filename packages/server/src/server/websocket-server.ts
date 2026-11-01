@@ -1902,6 +1902,7 @@ export class VoiceAssistantWebSocketServer {
         agentContextPolicy: true,
         agentExecutionOutcomes: true,
         agentRuntimeRetirement: true,
+        settledWorkerArchive: true,
         agentRequestReceipts: true,
         workspaceRequestReceipts: true,
         creationLifecycle: true,

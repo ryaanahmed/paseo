@@ -19,8 +19,10 @@ import { afterEach, expect, test, vi } from "vitest";
 import { z } from "zod";
 
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { Session } from "./session.js";
+import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import type { SessionOptions } from "./session.js";
 import { OWNER_PERMISSIONS } from "./authorization/index.js";
 import type { AgentUpdatesService } from "./session/agent-updates/agent-updates-service.js";
@@ -563,6 +565,7 @@ function createSessionForWorkspaceTests(
     agentStorage?: { [K in keyof SessionOptions["agentStorage"]]?: unknown };
     projectRegistry?: SessionOptions["projectRegistry"];
     workspaceRegistry?: SessionOptions["workspaceRegistry"];
+    workspaceSetupRuntime?: SessionOptions["workspaceSetupRuntime"];
     github?: ForgeService;
     paseoHome?: string;
     worktreesRoot?: string;
@@ -658,6 +661,7 @@ function createSessionForWorkspaceTests(
       paseoHome: options.paseoHome ?? "/tmp/paseo-test",
       worktreesRoot: options.worktreesRoot,
       agentManager,
+      workspaceSetupRuntime: options.workspaceSetupRuntime,
       agentStorage: asAgentStorage({
         list: async () => [
           createPersistedWorkspaceRecord({
@@ -5925,6 +5929,116 @@ test("archive_workspace_request hides non-destructive workspace records", async 
     | { payload: Record<string, unknown> }
     | undefined;
   expect(response?.payload.error).toBeNull();
+});
+
+test("settled worker inspection and archive preserve external source and refuse unsafe workspaces", async () => {
+  const emitted: SessionOutboundMessage[] = [];
+  const workspace = createPersistedWorkspaceRecord({
+    workspaceId: "worker-workspace",
+    projectId: "worker-project",
+    cwd: REPO_CWD,
+    kind: "worktree",
+    displayName: "worker",
+    background: true,
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  let storedAgents: Array<{ id: string; workspaceId: string; labels: Record<string, string> }> = [];
+  let hasTerminal = false;
+  const setupRuntime = new WorkspaceSetupRuntime();
+  const session = createSessionForWorkspaceTests({
+    onMessage: (message) => emitted.push(message),
+    agentStorage: { list: async () => storedAgents },
+    terminalManager: asTerminalManager({
+      getTerminals: async () => (hasTerminal ? [{}] : []),
+      beginSettledWorkerArchive: () => () => {},
+    }),
+    workspaceSetupRuntime: setupRuntime,
+    agentManager: {
+      beginSettledWorkerWorkspaceArchive: () => () => {},
+      runSettledWorkerArchive: async (
+        _input: unknown,
+        validate: () => Promise<string | null>,
+        commit?: (archivedAt: string) => Promise<void>,
+      ) => {
+        const reason = await validate();
+        if (reason) return { eligible: false, reason };
+        const archivedAt = "2026-11-01T00:00:00.000Z";
+        await commit?.(archivedAt);
+        return { eligible: true, ...(commit ? { archivedAt } : {}) };
+      },
+    },
+  });
+  session.workspaceRegistry.get = async () => workspace;
+  session.workspaceRegistry.archive = async (_workspaceId, archivedAt) => {
+    workspace.archivedAt = archivedAt;
+  };
+  session.workspaceRegistry.list = async () => [workspace];
+  const request = {
+    type: "workspace.settled_worker_archive.inspect.request" as const,
+    requestId: "inspect-worker",
+    workspaceId: workspace.workspaceId,
+    agentId: "worker-agent",
+    parentAgentId: "coordinator",
+    cwd: REPO_CWD,
+    clientMessageId: "message",
+    turnId: "turn",
+    executionId: "execution",
+  };
+  async function inspect(): Promise<string | undefined> {
+    emitted.length = 0;
+    await session.handleMessage(request);
+    return findByType(emitted, "workspace.settled_worker_archive.inspect.response")?.payload.reason;
+  }
+  expect(await inspect()).toBeUndefined();
+  hasTerminal = true;
+  expect(await inspect()).toBe("workspace_has_terminals");
+  hasTerminal = false;
+  let finishSetup: (() => void) | undefined;
+  const setupCompletion = new Promise<void>((resolve) => {
+    finishSetup = resolve;
+  });
+  setupRuntime.start(workspace.workspaceId, async () => setupCompletion);
+  expect(await inspect()).toBe("workspace_setup_running");
+  finishSetup?.();
+  await setupRuntime.stop(workspace.workspaceId);
+  request.cwd = path.join(tmpdir(), "paseo-settled-worker-missing-checkout");
+  workspace.cwd = request.cwd;
+  expect(await inspect()).toBeUndefined();
+  request.cwd = REPO_CWD;
+  workspace.cwd = REPO_CWD;
+  workspace.background = false;
+  expect(await inspect()).toBe("workspace_identity_changed");
+  workspace.background = true;
+  workspace.isPaseoOwnedWorktree = true;
+  expect(await inspect()).toBe("workspace_owned");
+  workspace.isPaseoOwnedWorktree = false;
+  storedAgents = [{ id: "other-agent", workspaceId: workspace.workspaceId, labels: {} }];
+  expect(await inspect()).toBe("workspace_not_singleton");
+  storedAgents = [
+    {
+      id: "other-agent",
+      workspaceId: "foreign-workspace",
+      labels: { [PARENT_AGENT_ID_LABEL]: "worker-agent" },
+    },
+  ];
+  expect(await inspect()).toBe("workspace_not_singleton");
+  storedAgents = [];
+  workspace.cwd = "/different-directory";
+  expect(await inspect()).toBe("workspace_identity_changed");
+  const sourcePath = mkdtempSync(path.join(tmpdir(), "settled-worker-archive-"));
+  workspace.cwd = sourcePath;
+  request.cwd = sourcePath;
+  emitted.length = 0;
+  await session.handleMessage({ ...request, type: "workspace.settled_worker_archive.request" });
+  expect(findByType(emitted, "workspace.settled_worker_archive.response")?.payload).toMatchObject({
+    archived: true,
+    archivedAt: "2026-11-01T00:00:00.000Z",
+    workspaceId: workspace.workspaceId,
+  });
+  expect(workspace.archivedAt).toBe("2026-11-01T00:00:00.000Z");
+  expect(existsSync(sourcePath)).toBe(true);
+  rmSync(sourcePath, { recursive: true, force: true });
 });
 
 test("archive_workspace_request archives a worktree-kind workspace and removes the directory on last reference", async () => {

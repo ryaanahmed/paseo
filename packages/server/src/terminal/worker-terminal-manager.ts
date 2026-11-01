@@ -155,6 +155,8 @@ export function createWorkerTerminalManager(
   const pendingRequests = new Map<string, PendingRequest>();
   const recordsById = new Map<string, WorkerTerminalRecord>();
   const terminalIdsByCwd = new Map<string, Set<string>>();
+  const settledArchiveBlocks = new Set<string>();
+  const creatingByWorkspace = new Map<string, number>();
   const terminalActivityTokenById = new Map<string, string>();
   const terminalsChangedListeners = new Set<TerminalsChangedListener>();
   const terminalActivityListeners = new Set<TerminalActivityListener>();
@@ -647,6 +649,17 @@ export function createWorkerTerminalManager(
   }
 
   return {
+    beginSettledWorkerArchive(workspaceId: string): (() => void) | null {
+      if (
+        settledArchiveBlocks.has(workspaceId) ||
+        creatingByWorkspace.has(workspaceId) ||
+        [...recordsById.values()].some((record) => record.session.workspaceId === workspaceId)
+      ) {
+        return null;
+      }
+      settledArchiveBlocks.add(workspaceId);
+      return () => settledArchiveBlocks.delete(workspaceId);
+    },
     async getTerminals(
       cwd: string,
       options?: { workspaceId?: string },
@@ -682,33 +695,46 @@ export function createWorkerTerminalManager(
     async createTerminal(
       options: WorkerCreateTerminalOptions & { workspaceId: string },
     ): Promise<TerminalSession> {
-      const terminalId = options.id ?? randomUUID();
-      const activityToken = createActivityToken();
-      const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
-      terminalActivityTokenById.set(terminalId, activityToken);
-      let result: {
-        terminal: RequiredWorkerTerminalInfo;
-        state: TerminalState;
-      };
+      if (settledArchiveBlocks.has(options.workspaceId)) {
+        throw new Error("settled_worker_archive_in_progress");
+      }
+      creatingByWorkspace.set(
+        options.workspaceId,
+        (creatingByWorkspace.get(options.workspaceId) ?? 0) + 1,
+      );
       try {
-        result = (await sendRequest({
-          type: "createTerminal",
-          options: {
-            ...options,
-            id: terminalId,
-            activityToken,
-            activityUrl: terminalActivityUrl,
-          },
-        })) as {
+        const terminalId = options.id ?? randomUUID();
+        const activityToken = createActivityToken();
+        const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
+        terminalActivityTokenById.set(terminalId, activityToken);
+        let result: {
           terminal: RequiredWorkerTerminalInfo;
           state: TerminalState;
         };
-      } catch (error) {
-        terminalActivityTokenById.delete(terminalId);
-        throw error;
+        try {
+          result = (await sendRequest({
+            type: "createTerminal",
+            options: {
+              ...options,
+              id: terminalId,
+              activityToken,
+              activityUrl: terminalActivityUrl,
+            },
+          })) as {
+            terminal: RequiredWorkerTerminalInfo;
+            state: TerminalState;
+          };
+        } catch (error) {
+          terminalActivityTokenById.delete(terminalId);
+          throw error;
+        }
+        const session = registerRecord({ info: result.terminal, state: result.state });
+        return session;
+      } finally {
+        const count = creatingByWorkspace.get(options.workspaceId)! - 1;
+        if (count === 0) creatingByWorkspace.delete(options.workspaceId);
+        else creatingByWorkspace.set(options.workspaceId, count);
       }
-      const session = registerRecord({ info: result.terminal, state: result.state });
-      return session;
     },
 
     registerCwdEnv(options: { cwd: string; env: Record<string, string> }): void {

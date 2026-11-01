@@ -66,6 +66,12 @@ export class AgentMessageQueue {
     );
   }
 
+  hasPending(agentId: string): boolean {
+    return [...this.records.values()].some(
+      (record) => record.agentId === agentId && record.state !== "settled",
+    );
+  }
+
   async enqueue(input: {
     agentId: string;
     prompt: AgentPromptInput;

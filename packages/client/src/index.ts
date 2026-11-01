@@ -10,12 +10,14 @@ export type { AgentAddress } from "@getpaseo/protocol/addresses";
 import { createHostActions, type PaseoHostActions } from "./hosts/index.js";
 export type { PaseoHostActions } from "./hosts/index.js";
 export type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/protocol/hosts";
+export type { SettledWorkerArchiveInput } from "@getpaseo/protocol/messages";
 import type { OwnedSubscription } from "./connection/index.js";
 export type { OwnedSubscription, SubscriptionObserver } from "./connection/index.js";
 import type { DaemonClientConfig } from "./daemon-client.js";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type {
   AgentSnapshotPayload,
+  SettledWorkerArchiveInput,
   CreationSnapshot,
   CreateAgentRequestMessage,
   FetchWorkspacesRequestMessage,
@@ -214,6 +216,15 @@ export interface PaseoProjectActions {
 }
 
 export interface PaseoWorkspaceActions {
+  supportsSettledWorkerArchive(): boolean;
+  inspectSettledWorkerArchive(
+    input: SettledWorkerArchiveInput,
+    requestId?: string,
+  ): ReturnType<DaemonClient["inspectSettledWorkerArchive"]>;
+  archiveSettledWorker(
+    input: SettledWorkerArchiveInput,
+    requestId?: string,
+  ): ReturnType<DaemonClient["archiveSettledWorker"]>;
   list(options: PaseoWorkspaceListOptions & { subscribe: {} }): Promise<
     PaseoWorkspaceListResult & {
       subscriptionId: string;
@@ -755,6 +766,20 @@ export function createPaseoApi(
       },
     },
     workspaces: {
+      supportsSettledWorkerArchive: () =>
+        daemonClient.getLastServerInfoMessage()?.features?.settledWorkerArchive === true,
+      inspectSettledWorkerArchive: (input, requestId) => {
+        if (daemonClient.getLastServerInfoMessage()?.features?.settledWorkerArchive !== true) {
+          throw new Error("settled_worker_archive_unavailable");
+        }
+        return daemonClient.inspectSettledWorkerArchive(input, requestId);
+      },
+      archiveSettledWorker: (input, requestId) => {
+        if (daemonClient.getLastServerInfoMessage()?.features?.settledWorkerArchive !== true) {
+          throw new Error("settled_worker_archive_unavailable");
+        }
+        return daemonClient.archiveSettledWorker(input, requestId);
+      },
       list: listWorkspaces,
       ref: (workspace) => createWorkspaceHandle(workspace),
       open: (input, requestId) =>

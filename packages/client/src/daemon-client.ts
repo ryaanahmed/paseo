@@ -22,6 +22,7 @@ import {
 } from "./connection/index.js";
 import { CreationClient } from "./creation/index.js";
 import type { CreationSnapshot } from "@getpaseo/protocol/messages";
+import type { SettledWorkerArchiveInput } from "@getpaseo/protocol/messages";
 import type { z } from "zod";
 import type { SessionEventSubscription } from "@getpaseo/protocol/messages";
 import type { ClientCapability } from "@getpaseo/protocol/client-capabilities";
@@ -2951,6 +2952,22 @@ export class DaemonClient {
         workspaceId,
       },
       responseType: "archive_workspace_response",
+    });
+  }
+
+  async inspectSettledWorkerArchive(input: SettledWorkerArchiveInput, requestId?: string) {
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { type: "workspace.settled_worker_archive.inspect.request", ...input },
+      responseType: "workspace.settled_worker_archive.inspect.response",
+    });
+  }
+
+  async archiveSettledWorker(input: SettledWorkerArchiveInput, requestId?: string) {
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { type: "workspace.settled_worker_archive.request", ...input },
+      responseType: "workspace.settled_worker_archive.response",
     });
   }
 

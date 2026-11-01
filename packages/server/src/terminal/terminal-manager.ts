@@ -50,6 +50,7 @@ export type TerminalWorkspaceContributionChangedListener = (
 ) => void;
 
 export interface TerminalManager {
+  beginSettledWorkerArchive(workspaceId: string): (() => void) | null;
   getTerminals(cwd: string, options?: { workspaceId?: string }): Promise<TerminalSession[]>;
   createTerminal(options: {
     id?: string;
@@ -115,6 +116,20 @@ export function createTerminalManager(
   const terminalWorkspaceContributionChangedListeners =
     new Set<TerminalWorkspaceContributionChangedListener>();
   const defaultEnvByRootCwd = new Map<string, Record<string, string>>();
+  const settledArchiveBlocks = new Set<string>();
+  const creatingByWorkspace = new Map<string, number>();
+
+  function beginTerminalCreation(workspaceId: string): () => void {
+    if (settledArchiveBlocks.has(workspaceId)) {
+      throw new Error("settled_worker_archive_in_progress");
+    }
+    creatingByWorkspace.set(workspaceId, (creatingByWorkspace.get(workspaceId) ?? 0) + 1);
+    return () => {
+      const count = creatingByWorkspace.get(workspaceId)! - 1;
+      if (count === 0) creatingByWorkspace.delete(workspaceId);
+      else creatingByWorkspace.set(workspaceId, count);
+    };
+  }
 
   function removeSessionById(id: string, options: { kill: boolean }): void {
     const session = terminalsById.get(id);
@@ -283,6 +298,17 @@ export function createTerminalManager(
   }
 
   return {
+    beginSettledWorkerArchive(workspaceId: string): (() => void) | null {
+      if (
+        settledArchiveBlocks.has(workspaceId) ||
+        creatingByWorkspace.has(workspaceId) ||
+        [...terminalsById.values()].some((terminal) => terminal.workspaceId === workspaceId)
+      ) {
+        return null;
+      }
+      settledArchiveBlocks.add(workspaceId);
+      return () => settledArchiveBlocks.delete(workspaceId);
+    },
     async getTerminals(
       cwd: string,
       options?: { workspaceId?: string },
@@ -323,51 +349,56 @@ export function createTerminalManager(
       activityUrl?: string | null;
     }): Promise<TerminalSession> {
       assertAbsolutePath(options.cwd);
+      const finishCreation = beginTerminalCreation(options.workspaceId);
 
-      const terminals = terminalsByCwd.get(options.cwd) ?? [];
-      const defaultName = `Terminal ${terminals.length + 1}`;
-      const inheritedEnv = resolveDefaultEnvForCwd(options.cwd);
-      const mergedEnv =
-        inheritedEnv || options.env ? { ...inheritedEnv, ...options.env } : undefined;
-      const terminalId = options.id ?? randomUUID();
-      const activityToken = options.activityToken ?? createActivityToken();
-      const terminalActivityUrl =
-        options.activityUrl === undefined
-          ? (managerOptions.getTerminalActivityUrl?.() ?? null)
-          : options.activityUrl;
-      const activityEnv = {
-        PASEO_TERMINAL_ID: terminalId,
-        PASEO_ACTIVITY_TOKEN: activityToken,
-        ...(terminalActivityUrl ? { PASEO_TERMINAL_ACTIVITY_URL: terminalActivityUrl } : {}),
-      };
-      terminalActivityTokenById.set(terminalId, activityToken);
-      let session: TerminalSession;
       try {
-        session = registerSession(
-          await createTerminal({
-            id: terminalId,
-            cwd: options.cwd,
-            workspaceId: options.workspaceId,
-            name: options.name ?? defaultName,
-            ...(options.title ? { title: options.title } : {}),
-            ...(options.command ? { command: options.command } : {}),
-            ...(options.args ? { args: options.args } : {}),
-            ...(options.rows !== undefined ? { rows: options.rows } : {}),
-            ...(options.cols !== undefined ? { cols: options.cols } : {}),
-            ...(mergedEnv ? { env: mergedEnv } : {}),
-            activityEnv,
-          }),
-        );
-      } catch (error) {
-        terminalActivityTokenById.delete(terminalId);
-        throw error;
+        const terminals = terminalsByCwd.get(options.cwd) ?? [];
+        const defaultName = `Terminal ${terminals.length + 1}`;
+        const inheritedEnv = resolveDefaultEnvForCwd(options.cwd);
+        const mergedEnv =
+          inheritedEnv || options.env ? { ...inheritedEnv, ...options.env } : undefined;
+        const terminalId = options.id ?? randomUUID();
+        const activityToken = options.activityToken ?? createActivityToken();
+        const terminalActivityUrl =
+          options.activityUrl === undefined
+            ? (managerOptions.getTerminalActivityUrl?.() ?? null)
+            : options.activityUrl;
+        const activityEnv = {
+          PASEO_TERMINAL_ID: terminalId,
+          PASEO_ACTIVITY_TOKEN: activityToken,
+          ...(terminalActivityUrl ? { PASEO_TERMINAL_ACTIVITY_URL: terminalActivityUrl } : {}),
+        };
+        terminalActivityTokenById.set(terminalId, activityToken);
+        let session: TerminalSession;
+        try {
+          session = registerSession(
+            await createTerminal({
+              id: terminalId,
+              cwd: options.cwd,
+              workspaceId: options.workspaceId,
+              name: options.name ?? defaultName,
+              ...(options.title ? { title: options.title } : {}),
+              ...(options.command ? { command: options.command } : {}),
+              ...(options.args ? { args: options.args } : {}),
+              ...(options.rows !== undefined ? { rows: options.rows } : {}),
+              ...(options.cols !== undefined ? { cols: options.cols } : {}),
+              ...(mergedEnv ? { env: mergedEnv } : {}),
+              activityEnv,
+            }),
+          );
+        } catch (error) {
+          terminalActivityTokenById.delete(terminalId);
+          throw error;
+        }
+
+        terminals.push(session);
+        terminalsByCwd.set(options.cwd, terminals);
+        emitTerminalsChanged({ cwd: options.cwd });
+
+        return session;
+      } finally {
+        finishCreation();
       }
-
-      terminals.push(session);
-      terminalsByCwd.set(options.cwd, terminals);
-      emitTerminalsChanged({ cwd: options.cwd });
-
-      return session;
     },
 
     registerCwdEnv(options: { cwd: string; env: Record<string, string> }): void {
