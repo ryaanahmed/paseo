@@ -4,6 +4,8 @@ import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
 import { stat } from "node:fs/promises";
+import { providerAdmissionConfig } from "./agent/provider-admission.js";
+import { providerAdmissionOwner } from "./agent/provider-admission-owner.js";
 import type { CreationSnapshot } from "@getpaseo/protocol/messages";
 import { CreationService } from "./creation/index.js";
 import { MessageReceipts } from "./message-receipts/index.js";
@@ -2031,6 +2033,8 @@ export class VoiceAssistantWebSocketServer {
         agentExecutionOutcomes: true,
         agentRuntimeRetirement: true,
         settledWorkerArchive: true,
+        requiredHostAdmission:
+          providerAdmissionConfig() !== null && providerAdmissionOwner.isReady(),
         agentRequestReceipts: true,
         workspaceRequestReceipts: true,
         creationLifecycle: true,
