@@ -14,6 +14,13 @@ export function normalizeTransportPayload(
   return copyArrayBufferViewToBuffer(data);
 }
 
+export function messageTooLargeError(size: number, limit: number): Error {
+  const toMiB = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  return new Error(
+    `Message is too large to send (${toMiB(size)} MiB). The limit is ${toMiB(limit)} MiB, so send fewer or smaller attachments.`,
+  );
+}
+
 export interface RelayTransportMessage {
   data: string | ArrayBuffer;
   isBinary: boolean;

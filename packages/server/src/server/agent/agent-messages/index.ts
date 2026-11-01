@@ -12,11 +12,13 @@ const sourceSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("agent-message"),
     agentId: agentIdSchema,
+    serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
   }),
   z.object({
     kind: z.literal("agent-notification"),
     agentId: agentIdSchema,
+    serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
     event: z.enum(["finished", "errored", "permission-required", "closed"]),
   }),
@@ -97,6 +99,7 @@ export function formatAgentMessage(
     ? `kind="${source.kind}" source-agent-id="${escapeXml(source.agentId)}"`
     : 'kind="user-message"';
   const title = source?.title ? ` source-agent-title="${escapeXml(source.title)}"` : "";
+  const server = source?.serverId ? ` source-agent-server-id="${escapeXml(source.serverId)}"` : "";
   const event = source?.kind === "agent-notification" ? ` event="${source.event}"` : "";
   // Keep delivery guidance separate from the sender's body during timeline projection.
   const interrupting = Boolean(source && options?.interrupting);
@@ -107,7 +110,7 @@ export function formatAgentMessage(
   const body = interrupting
     ? `${interruptionNotice(interruptedTools)}\n\n${message.text}`
     : message.text;
-  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${title}${event}${delivery}>\n${escapeXml(body)}\n</paseo-system>`;
+  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${title}${server}${event}${delivery}>\n${escapeXml(body)}\n</paseo-system>`;
 }
 
 export function parseAgentMessage(text: string): AgentMessage | null {
@@ -152,6 +155,7 @@ export function parseAgentMessage(text: string): AgentMessage | null {
     agentId: attributes.get("source-agent-id"),
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
+    serverId: attributes.get("source-agent-server-id"),
   });
   if (!source.success) return null;
   return { id, source: source.data, text: body };
