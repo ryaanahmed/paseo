@@ -173,7 +173,7 @@ paseo workspace create --isolation local --background --path /path/to/repo
 paseo run --workspace <workspace-id> --no-wait "review the checkout flow"
 ```
 
-Exact workspace and agent IDs remain accessible regardless of listing visibility.
+Exact workspace and agent IDs remain accessible regardless of listing visibility. `paseo agent reload <exact-agent-id>` also finds background agents. Restore uses the archived workspace ID and reports whether Paseo unarchived its existing directory or recreated its worktree.
 
 Then list, use, rename, or archive it:
 
@@ -184,6 +184,7 @@ paseo run --workspace <workspace-id> "implement authentication"
 paseo workspace rename <workspace-id> "Auth rework"
 paseo workspace rename <workspace-id> --reset   # back to the branch or directory name
 paseo workspace archive <workspace-id>
+paseo workspace restore <exact-workspace-id> --json
 ```
 
 Add `--forge <name>` to PR checkout when Paseo cannot infer the forge from the source checkout. See [Git worktrees](/docs/worktrees) for setup hooks and services.

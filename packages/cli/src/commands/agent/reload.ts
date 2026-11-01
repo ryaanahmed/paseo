@@ -34,6 +34,37 @@ export interface AgentReloadOptions extends CommandOptions {
 
 export type AgentReloadCommandResult = SingleResult<AgentReloadResult>;
 
+type ReloadClient = Pick<
+  Awaited<ReturnType<typeof connectToDaemon>>,
+  "fetchAgents" | "refreshAgent"
+>;
+
+export async function reloadAgent(
+  client: ReloadClient,
+  agentIdArg: string,
+): Promise<AgentReloadResult> {
+  const agentsPayload = await client.fetchAgents({
+    filter: { includeArchived: true, includeBackground: true },
+  });
+  const agents = agentsPayload.entries.map((entry) => entry.agent);
+  const agentId = resolveAgentId(agentIdArg, agents);
+  if (!agentId) {
+    const error: CommandError = {
+      code: "AGENT_NOT_FOUND",
+      message: `Agent not found: ${agentIdArg}`,
+      details: 'Use "paseo ls -a -g" to list available agents',
+    };
+    throw error;
+  }
+
+  const result = await client.refreshAgent(agentId);
+  return {
+    agentId: result.agentId,
+    status: "reloaded",
+    timelineSize: result.timelineSize ?? 0,
+  };
+}
+
 export async function runReloadCommand(
   agentIdArg: string,
   options: AgentReloadOptions,
@@ -51,29 +82,13 @@ export async function runReloadCommand(
   const client = await connectToDaemon({ target: options.daemonTarget });
 
   try {
-    const agentsPayload = await client.fetchAgents({ filter: { includeArchived: true } });
-    const agents = agentsPayload.entries.map((entry) => entry.agent);
-    const agentId = resolveAgentId(agentIdArg, agents);
-    if (!agentId) {
-      const error: CommandError = {
-        code: "AGENT_NOT_FOUND",
-        message: `Agent not found: ${agentIdArg}`,
-        details: 'Use "paseo ls" to list available agents',
-      };
-      throw error;
-    }
-
-    const result = await client.refreshAgent(agentId);
+    const result = await reloadAgent(client, agentIdArg);
 
     await client.close();
 
     return {
       type: "single",
-      data: {
-        agentId: result.agentId,
-        status: "reloaded",
-        timelineSize: result.timelineSize ?? 0,
-      },
+      data: result,
       schema: reloadSchema,
     };
   } catch (err) {
