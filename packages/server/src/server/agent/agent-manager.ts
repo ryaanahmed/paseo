@@ -791,8 +791,12 @@ export class AgentManager {
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
   private readonly workspaceRegistrationTasks = new Map<string, Set<Promise<void>>>();
+  private readonly parentAdmissionTasks = new Map<string, Set<Promise<void>>>();
+  private readonly nativeSessionRegistrationTasks = new Map<string, Set<Promise<void>>>();
   private readonly archivingWorkerWorkspaces = new Set<string>();
+  private readonly archivingWorkerParents = new Set<string>();
   private readonly archivingWorkers = new Set<string>();
+  private readonly archivingNativeSessions = new Set<string>();
   private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
   private readonly reloadedSessionCloses = new WeakMap<AgentSession, Promise<void>>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
@@ -1530,9 +1534,13 @@ export class AgentManager {
     options: CreateAgentOptions,
   ): Promise<ManagedAgent> {
     this.assertWorkerWorkspaceAdmission(options.workspaceId);
+    const parentAgentId = getParentAgentIdFromLabels(options.labels);
+    this.assertWorkerParentAdmission(parentAgentId);
     return this.trackAgentRegistrationOperation(
       this.createAgentInternal(config, agentId, options),
       options.workspaceId,
+      [],
+      parentAgentId,
     );
   }
 
@@ -1621,6 +1629,10 @@ export class AgentManager {
     resumeOptions?: AgentResumeSessionOptions,
   ): Promise<ManagedAgent> {
     this.assertWorkerWorkspaceAdmission(options?.workspaceId);
+    const parentAgentId = getParentAgentIdFromLabels(options?.labels);
+    this.assertWorkerParentAdmission(parentAgentId);
+    const nativeSessionKeys = this.nativeSessionKeys(handle);
+    this.assertNativeSessionAdmission(nativeSessionKeys);
     const resolvedAgentId = validateAgentId(
       agentId ?? this.idFactory(),
       "resumeAgentFromPersistence",
@@ -1636,6 +1648,8 @@ export class AgentManager {
         ),
       ),
       options?.workspaceId,
+      nativeSessionKeys,
+      parentAgentId,
     );
   }
 
@@ -1729,9 +1743,18 @@ export class AgentManager {
     labels?: Record<string, string>;
   }): Promise<ManagedAgent> {
     this.assertWorkerWorkspaceAdmission(input.workspaceId);
+    const parentAgentId = getParentAgentIdFromLabels(input.labels);
+    this.assertWorkerParentAdmission(parentAgentId);
+    const nativeSessionKeys = this.nativeSessionKeys({
+      provider: input.provider,
+      sessionId: input.providerHandleId,
+    });
+    this.assertNativeSessionAdmission(nativeSessionKeys);
     return this.trackAgentRegistrationOperation(
       this.importProviderSessionInternal(input),
       input.workspaceId,
+      nativeSessionKeys,
+      parentAgentId,
     );
   }
 
@@ -2135,6 +2158,8 @@ export class AgentManager {
         // Registration is blocked by the caller's workspace gate. This agent gate
         // blocks direct sends while evidence and native archive await I/O.
         if (commit) this.archivingWorkers.add(expected.agentId);
+        let releaseParent: (() => void) | null | undefined;
+        let releaseNativeSession: (() => void) | null = null;
         try {
           await this.drainSessionEvents(expected.agentId);
           let record: Awaited<ReturnType<AgentStorage["get"]>>;
@@ -2153,16 +2178,21 @@ export class AgentManager {
           if (record.workspaceId !== expected.workspaceId || record.internal) {
             return { eligible: false, reason: "worker_identity_changed" };
           }
+          releaseParent = this.checkWorkerParentArchive(expected.agentId, Boolean(commit));
+          if (releaseParent === null) {
+            return { eligible: false, reason: "worker_child_registration_busy" };
+          }
+          const nativeSession = await this.checkNativeSessionArchive(
+            expected.agentId,
+            record.persistence,
+            Boolean(commit),
+          );
+          releaseNativeSession = nativeSession.release;
+          if (nativeSession.reason) return { eligible: false, reason: nativeSession.reason };
           await this.messageQueue?.initialize();
           await this.messageQueue?.flush();
           const agent = this.agents.get(expected.agentId);
-          if (
-            this.messageQueue?.hasPending(expected.agentId) ||
-            this.hasInFlightRun(expected.agentId) ||
-            this.providerSubagents
-              .list(expected.agentId)
-              .some((child) => child.status === "running")
-          ) {
+          if (this.isSettledWorkerBusy(expected.agentId)) {
             return { eligible: false, reason: "worker_busy" };
           }
           const workspaceReason = await validateWorkspace();
@@ -2171,13 +2201,33 @@ export class AgentManager {
           if (!commit) return { eligible: true };
 
           const archivedAt = record.archivedAt ?? new Date().toISOString();
-          if (!record.archivedAt) await this.archiveSnapshotUnlocked(expected.agentId, archivedAt);
+          if (!record.archivedAt)
+            await this.archiveSnapshotUnlocked(expected.agentId, archivedAt, false);
           await commit(archivedAt);
           return { eligible: true, archivedAt };
         } finally {
+          releaseNativeSession?.();
+          releaseParent?.();
           if (commit) this.archivingWorkers.delete(expected.agentId);
         }
       }),
+    );
+  }
+
+  private checkWorkerParentArchive(
+    agentId: string,
+    commit: boolean,
+  ): (() => void) | null | undefined {
+    if (commit) return this.beginWorkerParentArchive(agentId);
+    if (this.archivingWorkerParents.has(agentId) || this.hasParentAdmission(agentId)) return null;
+    return undefined;
+  }
+
+  private isSettledWorkerBusy(agentId: string): boolean {
+    return (
+      Boolean(this.messageQueue?.hasPending(agentId)) ||
+      this.hasInFlightRun(agentId) ||
+      this.providerSubagents.list(agentId).some((child) => child.status === "running")
     );
   }
 
@@ -2562,17 +2612,24 @@ export class AgentManager {
     this.emitState(agent, { persist: false });
   }
 
-  async setLabels(agentId: string, labels: Record<string, string>): Promise<void> {
-    await this.runLifecycleMutation(agentId, async () => {
-      const agent = this.requireAgent(agentId);
-      await this.writeLabels(agent.id, labels);
-    });
+  setLabels(agentId: string, labels: Record<string, string>): Promise<void> {
+    const parentAgentId = getParentAgentIdFromLabels(labels);
+    this.assertWorkerParentAdmission(parentAgentId);
+    return this.trackParentAdmission(
+      this.runLifecycleMutation(agentId, async () => {
+        const agent = this.requireAgent(agentId);
+        await this.writeLabels(agent.id, labels);
+      }),
+      parentAgentId,
+    );
   }
 
   private async writeLabels(agentId: string, patch: AgentLabelPatch): Promise<WriteLabelsResult> {
     const liveAgent = this.agents.get(agentId);
     if (liveAgent) {
-      liveAgent.labels = applyLabelPatch(liveAgent.labels, patch);
+      const nextLabels = applyLabelPatch(liveAgent.labels, patch);
+      this.assertWorkerParentAdmission(getParentAgentIdFromLabels(nextLabels));
+      liveAgent.labels = nextLabels;
       this.touchUpdatedAt(liveAgent);
       await this.persistSnapshot(liveAgent);
       this.emitState(liveAgent, { persist: false });
@@ -2600,6 +2657,7 @@ export class AgentManager {
       ...(patch.labels ? { labels: applyLabelPatch(record.labels, patch.labels) } : {}),
       updatedAt: this.nextStoredUpdatedAt(record),
     };
+    this.assertWorkerParentAdmission(getParentAgentIdFromLabels(nextRecord.labels));
     await registry.upsert(nextRecord);
     return nextRecord;
   }
@@ -2720,11 +2778,13 @@ export class AgentManager {
   private async archiveSnapshotUnlocked(
     agentId: string,
     archivedAt: string,
+    cascadeChildren = true,
   ): Promise<StoredAgentRecord> {
     const registry = this.requireRegistry();
     // A stored-only archive can have waited behind a persisted resume. Reuse the
     // live archive transition so its newly acquired runtime is closed as well.
     if (this.agents.has(agentId)) {
+      if (!cascadeChildren) throw new Error("worker_runtime_loaded");
       await this.archiveAgentUnlocked(agentId, archivedAt);
       const archivedRecord = await registry.get(agentId);
       if (!archivedRecord) throw new Error(`Agent not found: ${agentId}`);
@@ -2744,17 +2804,20 @@ export class AgentManager {
     if (!nextRecord.internal) this.dispatchStoredAgentState(nextRecord);
 
     await this.fireAgentArchived(agentId);
-    await this.cascadeArchiveChildren(record);
+    if (cascadeChildren) await this.cascadeArchiveChildren(record);
 
     return nextRecord;
   }
 
-  async unarchiveSnapshot(
+  unarchiveSnapshot(
     agentId: string,
     updates?: { workspaceId?: string; labels?: AgentLabelPatch },
   ): Promise<boolean> {
-    return this.runLifecycleMutation(agentId, () =>
-      this.unarchiveSnapshotUnlocked(agentId, updates),
+    const parentAgentId = getParentAgentIdFromLabels(updates?.labels);
+    this.assertWorkerParentAdmission(parentAgentId);
+    return this.trackParentAdmission(
+      this.runLifecycleMutation(agentId, () => this.unarchiveSnapshotUnlocked(agentId, updates)),
+      parentAgentId,
     );
   }
 
@@ -2773,10 +2836,15 @@ export class AgentManager {
     if (this.agents.has(agentId)) await this.closeAgentRuntime(agentId);
     await this.syncNativeArchiveState(record.provider, record.persistence, "restore");
 
+    const nextLabels = updates?.labels
+      ? applyLabelPatch(record.labels, updates.labels)
+      : record.labels;
+    this.assertWorkerParentAdmission(getParentAgentIdFromLabels(nextLabels));
+
     await registry.upsert({
       ...record,
       ...(updates?.workspaceId ? { workspaceId: updates.workspaceId } : {}),
-      ...(updates?.labels ? { labels: applyLabelPatch(record.labels, updates.labels) } : {}),
+      ...(updates?.labels ? { labels: nextLabels } : {}),
       archivedAt: null,
       updatedAt: new Date().toISOString(),
     });
@@ -2802,15 +2870,18 @@ export class AgentManager {
     await this.unarchiveSnapshot(matched.id);
   }
 
-  async updateAgentMetadata(
+  updateAgentMetadata(
     agentId: string,
     updates: {
       title?: string;
       labels?: Record<string, string>;
     },
   ): Promise<void> {
-    await this.runLifecycleMutation(agentId, () =>
-      this.updateAgentMetadataUnlocked(agentId, updates),
+    const parentAgentId = getParentAgentIdFromLabels(updates.labels);
+    this.assertWorkerParentAdmission(parentAgentId);
+    return this.trackParentAdmission(
+      this.runLifecycleMutation(agentId, () => this.updateAgentMetadataUnlocked(agentId, updates)),
+      parentAgentId,
     );
   }
 
@@ -4105,6 +4176,8 @@ export class AgentManager {
     let registered = false;
     try {
       this.assertAcceptingAgentRegistrations();
+      this.assertWorkerParentAdmission(getParentAgentIdFromLabels(options?.labels));
+      this.assertSessionRegistrationAdmission(session, options);
       const resolvedAgentId = validateAgentId(agentId, "registerSession");
       if (this.agents.has(resolvedAgentId)) {
         throw new Error(`Agent with id ${resolvedAgentId} already exists`);
@@ -4141,6 +4214,8 @@ export class AgentManager {
       }
 
       this.assertAcceptingAgentRegistrations();
+      this.assertWorkerParentAdmission(getParentAgentIdFromLabels(options?.labels));
+      this.assertSessionRegistrationAdmission(session, options);
       this.agents.set(resolvedAgentId, managed);
       registered = true;
       // Initialize previousStatus to track transitions
@@ -5649,6 +5724,123 @@ export class AgentManager {
     }
   }
 
+  private assertWorkerParentAdmission(parentAgentId: string | null): void {
+    if (parentAgentId && this.archivingWorkerParents.has(parentAgentId)) {
+      throw new Error("settled_worker_parent_archiving");
+    }
+  }
+
+  private hasParentAdmission(parentAgentId: string): boolean {
+    return Boolean(this.parentAdmissionTasks.get(parentAgentId)?.size);
+  }
+
+  private beginWorkerParentArchive(parentAgentId: string): (() => void) | null {
+    if (this.archivingWorkerParents.has(parentAgentId) || this.hasParentAdmission(parentAgentId)) {
+      return null;
+    }
+    this.archivingWorkerParents.add(parentAgentId);
+    return () => this.archivingWorkerParents.delete(parentAgentId);
+  }
+
+  private trackParentAdmission<T>(result: Promise<T>, parentAgentId: string | null): Promise<T> {
+    if (!parentAgentId) return result;
+    const settled = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    let tasks = this.parentAdmissionTasks.get(parentAgentId);
+    if (!tasks) {
+      tasks = new Set();
+      this.parentAdmissionTasks.set(parentAgentId, tasks);
+    }
+    tasks.add(settled);
+    return result.finally(() => {
+      const pending = this.parentAdmissionTasks.get(parentAgentId);
+      pending?.delete(settled);
+      if (pending?.size === 0) this.parentAdmissionTasks.delete(parentAgentId);
+    });
+  }
+
+  private nativeSessionKeys(handle: AgentPersistenceHandle | null | undefined): string[] {
+    if (!handle) return [];
+    const ids = [handle.sessionId, handle.nativeHandle].filter(
+      (id): id is string => typeof id === "string" && id.length > 0,
+    );
+    return [...new Set(ids.map((id) => JSON.stringify([handle.provider, id])))];
+  }
+
+  private assertNativeSessionAdmission(keys: readonly string[]): void {
+    if (keys.some((key) => this.archivingNativeSessions.has(key))) {
+      throw new Error("settled_worker_native_session_archiving");
+    }
+  }
+
+  private hasNativeSessionRegistration(keys: readonly string[]): boolean {
+    return keys.some((key) => Boolean(this.nativeSessionRegistrationTasks.get(key)?.size));
+  }
+
+  private beginNativeSessionArchive(keys: readonly string[]): (() => void) | null {
+    if (
+      keys.some((key) => this.archivingNativeSessions.has(key)) ||
+      this.hasNativeSessionRegistration(keys)
+    ) {
+      return null;
+    }
+    for (const key of keys) this.archivingNativeSessions.add(key);
+    return () => {
+      for (const key of keys) this.archivingNativeSessions.delete(key);
+    };
+  }
+
+  private async hasRegisteredNativeSessionAlias(
+    agentId: string,
+    keys: readonly string[],
+  ): Promise<boolean> {
+    const aliases = (await this.requireRegistry().list()).some(
+      (record) =>
+        record.id !== agentId &&
+        this.nativeSessionKeys(record.persistence).some((key) => keys.includes(key)),
+    );
+    if (aliases) return true;
+    return [...this.agents.values()].some(
+      (agent) =>
+        agent.id !== agentId &&
+        this.nativeSessionKeys(agent.persistence).some((key) => keys.includes(key)),
+    );
+  }
+
+  private async checkNativeSessionArchive(
+    agentId: string,
+    persistence: AgentPersistenceHandle | null | undefined,
+    reserve: boolean,
+  ): Promise<{ reason: string | null; release: (() => void) | null }> {
+    const keys = this.nativeSessionKeys(persistence);
+    if (keys.length === 0) return { reason: "worker_provider_session_unknown", release: null };
+    let release: (() => void) | null = null;
+    if (reserve) {
+      release = this.beginNativeSessionArchive(keys);
+      if (!release) return { reason: "worker_provider_session_busy", release: null };
+    } else if (
+      this.hasNativeSessionRegistration(keys) ||
+      keys.some((key) => this.archivingNativeSessions.has(key))
+    ) {
+      return { reason: "worker_provider_session_busy", release: null };
+    }
+    if (await this.hasRegisteredNativeSessionAlias(agentId, keys)) {
+      return { reason: "worker_provider_session_aliased", release };
+    }
+    return { reason: null, release };
+  }
+
+  private assertSessionRegistrationAdmission(
+    session: AgentSession,
+    options: { persistence?: AgentPersistenceHandle } | undefined,
+  ): void {
+    this.assertNativeSessionAdmission(
+      this.nativeSessionKeys(options?.persistence ?? session.describePersistence()),
+    );
+  }
+
   beginSettledWorkerWorkspaceArchive(workspaceId: string): (() => void) | null {
     if (this.archivingWorkerWorkspaces.has(workspaceId)) return null;
     this.archivingWorkerWorkspaces.add(workspaceId);
@@ -5659,7 +5851,12 @@ export class AgentManager {
     return () => this.archivingWorkerWorkspaces.delete(workspaceId);
   }
 
-  private trackAgentRegistrationOperation<T>(result: Promise<T>, workspaceId?: string): Promise<T> {
+  private trackAgentRegistrationOperation<T>(
+    result: Promise<T>,
+    workspaceId?: string,
+    nativeSessionKeys: readonly string[] = [],
+    parentAgentId: string | null = null,
+  ): Promise<T> {
     const settled = result.then(
       () => undefined,
       () => undefined,
@@ -5673,12 +5870,38 @@ export class AgentManager {
       }
       tasks.add(settled);
     }
+    if (parentAgentId) {
+      let tasks = this.parentAdmissionTasks.get(parentAgentId);
+      if (!tasks) {
+        tasks = new Set();
+        this.parentAdmissionTasks.set(parentAgentId, tasks);
+      }
+      tasks.add(settled);
+    }
+    for (const key of nativeSessionKeys) {
+      let tasks = this.nativeSessionRegistrationTasks.get(key);
+      if (!tasks) {
+        tasks = new Set();
+        this.nativeSessionRegistrationTasks.set(key, tasks);
+      }
+      tasks.add(settled);
+    }
     return result.finally(() => {
       this.agentRegistrationTasks.delete(settled);
       if (workspaceId) {
         const tasks = this.workspaceRegistrationTasks.get(workspaceId);
         tasks?.delete(settled);
         if (tasks?.size === 0) this.workspaceRegistrationTasks.delete(workspaceId);
+      }
+      if (parentAgentId) {
+        const tasks = this.parentAdmissionTasks.get(parentAgentId);
+        tasks?.delete(settled);
+        if (tasks?.size === 0) this.parentAdmissionTasks.delete(parentAgentId);
+      }
+      for (const key of nativeSessionKeys) {
+        const tasks = this.nativeSessionRegistrationTasks.get(key);
+        tasks?.delete(settled);
+        if (tasks?.size === 0) this.nativeSessionRegistrationTasks.delete(key);
       }
     });
   }

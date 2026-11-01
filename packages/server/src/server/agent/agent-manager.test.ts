@@ -12673,6 +12673,273 @@ test("settled worker archive refuses a changed latest execution without archivin
   }
 });
 
+test("settled worker archive refuses a legacy resume alias before and after registration", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const started = deferred<void>();
+  const proceed = deferred<void>();
+  let aliasId: string | undefined;
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    const handle = (await f.registry.get(f.agent.id))!.persistence!;
+    vi.spyOn(f.client, "resumeSession").mockImplementation(async (_handle, config) => {
+      started.resolve();
+      await proceed.promise;
+      return new TestAgentSession({ provider: "codex", cwd: config?.cwd ?? f.expected.cwd });
+    });
+    // Legacy resume supplies no agent ID or workspace ID. It still owns this
+    // provider session while its new, unplaced agent is being registered.
+    const resuming = f.manager.resumeAgentFromPersistence(handle, { cwd: f.expected.cwd });
+    await started.promise;
+    const expected = {
+      ...f.expected,
+      workspaceId: "worker-workspace",
+      agentId: f.agent.id,
+      clientMessageId: f.expected.clientMessageId!,
+    };
+    const commit = vi.fn();
+    expect(
+      await f.manager.runSettledWorkerArchive(expected, async () => null, commit),
+    ).toMatchObject({
+      eligible: false,
+      reason: "worker_provider_session_busy",
+    });
+    proceed.resolve();
+    const alias = await resuming;
+    aliasId = alias.id;
+    expect(alias.workspaceId).toBeUndefined();
+    expect(
+      await f.manager.runSettledWorkerArchive(expected, async () => null, commit),
+    ).toMatchObject({
+      eligible: false,
+      reason: "worker_provider_session_aliased",
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBeUndefined();
+  } finally {
+    proceed.resolve();
+    if (aliasId) await f.manager.closeAgent(aliasId);
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive blocks new resume and import aliases through commit", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const committing = deferred<void>();
+  const finishCommit = deferred<void>();
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    const handle = (await f.registry.get(f.agent.id))!.persistence!;
+    const expected = {
+      ...f.expected,
+      workspaceId: "worker-workspace",
+      agentId: f.agent.id,
+      clientMessageId: f.expected.clientMessageId!,
+    };
+    const archiving = f.manager.runSettledWorkerArchive(
+      expected,
+      async () => null,
+      async () => {
+        committing.resolve();
+        await finishCommit.promise;
+      },
+    );
+    await committing.promise;
+    expect(() => f.manager.resumeAgentFromPersistence(handle, { cwd: f.expected.cwd })).toThrow(
+      "settled_worker_native_session_archiving",
+    );
+    expect(() =>
+      f.manager.importProviderSession({
+        provider: "codex",
+        providerHandleId: handle.sessionId,
+        cwd: f.expected.cwd,
+        workspaceId: "other-workspace",
+      }),
+    ).toThrow("settled_worker_native_session_archiving");
+    finishCommit.resolve();
+    await expect(archiving).resolves.toMatchObject({ eligible: true });
+  } finally {
+    finishCommit.resolve();
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive refuses an in-flight child registering in another workspace", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const started = deferred<void>();
+  const proceed = deferred<void>();
+  let childId: string | undefined;
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    vi.spyOn(f.client, "createSession").mockImplementation(async (config) => {
+      started.resolve();
+      await proceed.promise;
+      return new TestAgentSession(config);
+    });
+    const creating = f.manager.createAgent({ provider: "codex", cwd: f.expected.cwd }, undefined, {
+      workspaceId: "other-workspace",
+      labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+    });
+    await started.promise;
+    const commit = vi.fn();
+    expect(
+      await f.manager.runSettledWorkerArchive(
+        {
+          ...f.expected,
+          workspaceId: "worker-workspace",
+          agentId: f.agent.id,
+          clientMessageId: f.expected.clientMessageId!,
+        },
+        async () => null,
+        commit,
+      ),
+    ).toMatchObject({ eligible: false, reason: "worker_child_registration_busy" });
+    expect(commit).not.toHaveBeenCalled();
+    proceed.resolve();
+    const child = await creating;
+    childId = child.id;
+    expect(child.workspaceId).toBe("other-workspace");
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBeUndefined();
+  } finally {
+    proceed.resolve();
+    if (childId) await f.manager.closeAgent(childId);
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive blocks a new cross-workspace child without cascading", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const committing = deferred<void>();
+  const finishCommit = deferred<void>();
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    const archiving = f.manager.runSettledWorkerArchive(
+      {
+        ...f.expected,
+        workspaceId: "worker-workspace",
+        agentId: f.agent.id,
+        clientMessageId: f.expected.clientMessageId!,
+      },
+      async () => null,
+      async () => {
+        committing.resolve();
+        await finishCommit.promise;
+      },
+    );
+    await committing.promise;
+    expect(() =>
+      f.manager.createAgent({ provider: "codex", cwd: f.expected.cwd }, undefined, {
+        workspaceId: "other-workspace",
+        labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+      }),
+    ).toThrow("settled_worker_parent_archiving");
+    finishCommit.resolve();
+    await expect(archiving).resolves.toMatchObject({ eligible: true });
+    expect((await f.registry.list()).filter((record) => record.id !== f.agent.id)).toEqual([]);
+  } finally {
+    finishCommit.resolve();
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive refuses an in-flight cross-workspace reparent", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const started = deferred<void>();
+  const proceed = deferred<void>();
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    const child = await f.manager.createAgent(
+      { provider: "codex", cwd: f.expected.cwd },
+      undefined,
+      { workspaceId: "other-workspace" },
+    );
+    await f.manager.closeAgent(child.id);
+    const upsert = f.registry.upsert.bind(f.registry);
+    vi.spyOn(f.registry, "upsert").mockImplementation(async (record) => {
+      if (record.id === child.id && record.labels[PARENT_AGENT_ID_LABEL] === f.agent.id) {
+        started.resolve();
+        await proceed.promise;
+      }
+      return upsert(record);
+    });
+    const reparenting = f.manager.updateAgentMetadata(child.id, {
+      labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+    });
+    await started.promise;
+    const commit = vi.fn();
+    expect(
+      await f.manager.runSettledWorkerArchive(
+        {
+          ...f.expected,
+          workspaceId: "worker-workspace",
+          agentId: f.agent.id,
+          clientMessageId: f.expected.clientMessageId!,
+        },
+        async () => null,
+        commit,
+      ),
+    ).toMatchObject({ eligible: false, reason: "worker_child_registration_busy" });
+    expect(commit).not.toHaveBeenCalled();
+    proceed.resolve();
+    await reparenting;
+  } finally {
+    proceed.resolve();
+    await f.cleanup();
+  }
+});
+
+test("settled worker single-record archive never cascades to an unexpected child", async () => {
+  const f = await retirementFixture(async () => {}, "worker-workspace");
+  const committing = deferred<void>();
+  const finishCommit = deferred<void>();
+  let childId: string | undefined;
+  let otherId: string | undefined;
+  try {
+    await f.manager.retireAgentRuntime(f.agent.id, f.expected);
+    const child = await f.manager.createAgent(
+      { provider: "codex", cwd: f.expected.cwd },
+      undefined,
+      { workspaceId: "other-workspace", labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id } },
+    );
+    childId = child.id;
+    const other = await f.manager.createAgent(
+      { provider: "codex", cwd: f.expected.cwd },
+      undefined,
+      { workspaceId: "another-workspace" },
+    );
+    otherId = other.id;
+    // This direct manager call deliberately omits the session's descendant
+    // validator, proving the specialized transition itself cannot cascade.
+    const archiving = f.manager.runSettledWorkerArchive(
+      {
+        ...f.expected,
+        workspaceId: "worker-workspace",
+        agentId: f.agent.id,
+        clientMessageId: f.expected.clientMessageId!,
+      },
+      async () => null,
+      async () => {
+        committing.resolve();
+        await finishCommit.promise;
+      },
+    );
+    await committing.promise;
+    expect(f.manager.getAgent(child.id)).not.toBeNull();
+    expect(() =>
+      f.manager.updateAgentMetadata(other.id, {
+        labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+      }),
+    ).toThrow("settled_worker_parent_archiving");
+    finishCommit.resolve();
+    await expect(archiving).resolves.toMatchObject({ eligible: true });
+    expect((await f.registry.get(child.id))?.archivedAt).toBeUndefined();
+  } finally {
+    finishCommit.resolve();
+    if (otherId) await f.manager.closeAgent(otherId);
+    if (childId) await f.manager.closeAgent(childId);
+    await f.cleanup();
+  }
+});
+
 test("settled workspace archive refuses overlapping agent registration", async () => {
   const f = await retirementFixture(async () => {}, "worker-workspace");
   const proceed = deferred<void>();
