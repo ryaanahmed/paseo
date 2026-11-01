@@ -1431,6 +1431,42 @@ export const SendAgentMessageRequestSchema = z.object({
   attachments: AgentAttachmentsSchema,
 });
 
+const PeerReplyAddressSchema = z.object({
+  serverId: z.string().min(1),
+  agentId: z.string().min(1),
+  messageId: z.string().min(1),
+});
+
+export const AgentPeerSendRequestSchema = z.object({
+  type: z.literal("agent.peer.send.request"),
+  requestId: z.string(),
+  senderAgentId: z.string().min(1),
+  serverId: z.string().min(1),
+  recipientAgentId: z.string().min(1),
+  text: z.string(),
+  clientMessageId: z.string().min(1),
+  activeTurnBehavior: ActiveTurnBehaviorSchema.optional(),
+  sessionMode: z.string().optional(),
+  images: z.array(ImageAttachmentSchema).optional(),
+  attachments: AgentAttachmentsSchema,
+});
+
+export const AgentPeerDeliverRequestSchema = z.object({
+  type: z.literal("agent.peer.deliver.request"),
+  requestId: z.string(),
+  originServerId: z.string().min(1),
+  senderAgentId: z.string().min(1),
+  senderTitle: z.string().min(1).optional(),
+  recipientAgentId: z.string().min(1),
+  text: z.string(),
+  clientMessageId: z.string().min(1),
+  replyTo: PeerReplyAddressSchema,
+  activeTurnBehavior: ActiveTurnBehaviorSchema.optional(),
+  sessionMode: z.string().optional(),
+  images: z.array(ImageAttachmentSchema).optional(),
+  attachments: AgentAttachmentsSchema,
+});
+
 export const WaitForFinishRequestSchema = z.object({
   type: z.literal("wait_for_finish_request"),
   requestId: z.string(),
@@ -3318,6 +3354,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceRecoveryRestoreRequestSchema,
   SetVoiceModeMessageSchema,
   SendAgentMessageRequestSchema,
+  AgentPeerSendRequestSchema,
+  AgentPeerDeliverRequestSchema,
   WaitForFinishRequestSchema,
   DaemonGetStatusRequestSchema,
   DaemonGetPairingOfferRequestSchema,
@@ -3680,6 +3718,7 @@ export const ServerInfoStatusPayloadSchema = z
         providersSnapshot: z.boolean().optional(),
         connectedHosts: z.boolean().optional(),
         hostMultiplexing: z.boolean().optional(),
+        peerMessagesV1: z.boolean().optional(),
         usageSources: z.boolean().optional(),
         // COMPAT(providersSnapshotCwd): added in v0.3.2, remove gate after 2027-02-10.
         providersSnapshotCwd: z.boolean().optional(),
@@ -5102,6 +5141,24 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     queued: z.boolean().optional(),
     error: z.string().nullable(),
   }),
+});
+
+const PeerReceiptSchema = z.object({
+  requestId: z.string(),
+  serverId: z.string().min(1),
+  recipientAgentId: z.string().min(1),
+  clientMessageId: z.string().min(1),
+  queued: z.boolean(),
+});
+
+export const AgentPeerSendResponseSchema = z.object({
+  type: z.literal("agent.peer.send.response"),
+  payload: PeerReceiptSchema,
+});
+
+export const AgentPeerDeliverResponseSchema = z.object({
+  type: z.literal("agent.peer.deliver.response"),
+  payload: PeerReceiptSchema,
 });
 
 export const WaitForFinishResponseMessageSchema = z.object({
@@ -7091,6 +7148,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceClearAttentionResponseSchema,
   WorkspaceMarkUnreadResponseSchema,
   SendAgentMessageResponseMessageSchema,
+  AgentPeerSendResponseSchema,
+  AgentPeerDeliverResponseSchema,
   SetVoiceModeResponseMessageSchema,
   DaemonGetStatusResponseSchema,
   DaemonGetPairingOfferResponseSchema,

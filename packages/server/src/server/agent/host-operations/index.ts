@@ -1,5 +1,5 @@
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
-import type { ActiveTurnBehavior, AgentSnapshotPayload } from "@getpaseo/protocol/messages";
+import type { AgentSnapshotPayload, DaemonPermission } from "@getpaseo/protocol/messages";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
@@ -25,7 +25,6 @@ export interface HostOperations {
   createAgent: HostOperation;
   createWorkspace: HostOperation;
   listWorkspaces: HostOperation;
-  sendPrompt: HostOperation;
   getStatus: HostOperation;
   getActivity: HostOperation;
   listAgents: HostOperation;
@@ -42,7 +41,14 @@ export interface ToolHosts {
 }
 
 /** Daemon MCP has the daemon's authority, bounded by the destination's admission of its link. */
-export function createToolHosts(hosts: ConnectedHosts): ToolHosts {
+export function createToolHosts(
+  hosts: ConnectedHosts,
+  context: {
+    permissions: readonly DaemonPermission[];
+    sourceId: string;
+    originSessionId: string;
+  } = { permissions: OWNER_PERMISSIONS, sourceId: "mcp", originSessionId: "mcp" },
+): ToolHosts {
   return {
     directory: () => hosts.list(),
     async use(serverId, action) {
@@ -58,9 +64,9 @@ export function createToolHosts(hosts: ConnectedHosts): ToolHosts {
           .openRoute({
             serverId,
             scopeId: randomUUID(),
-            sourceId: "mcp",
-            originSessionId: "mcp",
-            permissions: OWNER_PERMISSIONS,
+            sourceId: context.sourceId,
+            originSessionId: context.originSessionId,
+            permissions: [...context.permissions],
             signal: lifetime.signal,
             frame: (data) => {
               for (const listener of messages) listener(data, typeof data !== "string");
@@ -203,28 +209,6 @@ export function createHostResolver(input: {
               workspaceId: snapshot.workspaceId,
               currentModeId: snapshot.currentModeId,
               availableModes: snapshot.availableModes,
-            });
-          },
-          async sendPrompt(args) {
-            const agentId = args.agentId as string;
-            if (args.sessionMode !== undefined)
-              await client.setAgentMode(agentId, args.sessionMode as string);
-            await client.sendMessage(agentId, args.prompt as string, {
-              sourceAgentId: input.callerAgentId,
-              sourceAgentServerId: input.callerAgentId ? input.serverId : undefined,
-              activeTurnBehavior:
-                (args.activeTurnBehavior as ActiveTurnBehavior | undefined) ??
-                (input.callerAgentId ? "steer" : "interrupt"),
-            });
-            const agent = (await client.fetchAgent(agentId))?.agent;
-            if (!agent) throw new Error(`Agent ${agentId} not found`);
-            return result({
-              success: true,
-              status: agent.status,
-              guidance:
-                input.callerAgentId && args.notifyOnFinish !== false
-                  ? "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
-                  : "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.",
             });
           },
           async getStatus(args) {

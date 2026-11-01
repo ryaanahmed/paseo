@@ -3742,6 +3742,38 @@ export class DaemonClient {
   // Agent Interaction
   // ============================================================================
 
+  private requirePeerMessages(): void {
+    if (this.lastServerInfoMessage?.features?.peerMessagesV1 !== true) {
+      throw new AgentMessageRejectedError("Update the Paseo host to send peer messages.");
+    }
+  }
+
+  async sendPeerMessage(
+    input: Omit<
+      Extract<SessionInboundMessage, { type: "agent.peer.send.request" }>,
+      "type" | "requestId"
+    >,
+  ): Promise<CorrelatedResponsePayload<"agent.peer.send.response">> {
+    this.requirePeerMessages();
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "agent.peer.send.request", ...input },
+      responseType: "agent.peer.send.response",
+    });
+  }
+
+  async deliverPeerMessage(
+    input: Omit<
+      Extract<SessionInboundMessage, { type: "agent.peer.deliver.request" }>,
+      "type" | "requestId"
+    >,
+  ): Promise<CorrelatedResponsePayload<"agent.peer.deliver.response">> {
+    this.requirePeerMessages();
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "agent.peer.deliver.request", ...input },
+      responseType: "agent.peer.deliver.response",
+    });
+  }
+
   // Reject unsupported delivery semantics before submitting a message.
   private requireMessageCapabilities(options?: SendMessageOptions): void {
     if (

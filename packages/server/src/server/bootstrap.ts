@@ -1408,12 +1408,24 @@ export async function createPaseoDaemon(
 
   const createAgentToolHostDependencies = (
     runtime: PaseoToolRuntimeContext,
+    trustedAgentRuntime = false,
   ): PaseoToolHostDependencies => ({
     serverId,
     hosts: () => {
       if (!wsServer) throw new Error("Daemon is not accepting host operations");
       return wsServer.toolHosts();
     },
+    ...(trustedAgentRuntime && runtime.callerAgentId
+      ? {
+          peerSend: (
+            input: Parameters<NonNullable<PaseoToolHostDependencies["peerSend"]>>[0],
+            callerAgentId: string,
+          ) => {
+            if (!wsServer) throw new Error("Daemon is not accepting peer messages");
+            return wsServer.sendPeerFromAgent(input, callerAgentId);
+          },
+        }
+      : {}),
     agentManager,
     agentStorage,
     terminalManager,
@@ -1477,7 +1489,7 @@ export async function createPaseoDaemon(
     logger,
   });
   const createAgentToolCatalog = (runtime: PaseoToolRuntimeContext) =>
-    createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
+    createPaseoToolCatalog(createAgentToolHostDependencies(runtime, true));
   const setAgentProviderToolsEnabled = (enabled: boolean) => {
     agentProviderRuntime.setPaseoToolCatalog(enabled ? createAgentToolCatalog({}) : null);
   };

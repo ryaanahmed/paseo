@@ -1,4 +1,5 @@
 import { createToolHosts } from "./agent/host-operations/index.js";
+import { PeerMessages, type PeerSend, type PeerReceipt } from "./agent/peer-messages.js";
 import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
@@ -561,6 +562,23 @@ export class VoiceAssistantWebSocketServer {
 
   toolHosts() {
     return createToolHosts(this.connectedHosts);
+  }
+  sendPeerFromAgent(input: PeerSend, callerAgentId: string): Promise<PeerReceipt> {
+    if (input.senderAgentId !== callerAgentId) {
+      throw new Error("Peer sender does not match the calling agent");
+    }
+    return new PeerMessages(
+      this.serverId,
+      this.connectedHosts,
+      this.agentManager,
+      this.agentStorage,
+      this.messageReceipts,
+      this.logger,
+    ).send(input, {
+      permissions: OWNER_PERMISSIONS,
+      sourceId: `agent:${callerAgentId}`,
+      originSessionId: `agent:${callerAgentId}`,
+    });
   }
   private readonly passwordHash: string | undefined;
   private readonly credentialSource: DaemonAuthConfig | undefined;
@@ -1515,6 +1533,7 @@ export class VoiceAssistantWebSocketServer {
   private createSocketSession(options: SocketSessionOptions): Session {
     return new Session({
       connectedHosts: this.connectedHosts,
+      peerMessagesEnabled: true,
       getConnectedHostBufferedAmount: () => {
         let total = 0;
         for (const socket of this.sessions.keys()) {
@@ -1896,6 +1915,7 @@ export class VoiceAssistantWebSocketServer {
       features: {
         connectedHosts: true,
         hostMultiplexing: true,
+        peerMessagesV1: true,
         usageSources: true,
         ownedSubscriptions: true,
         agentRoles: true,

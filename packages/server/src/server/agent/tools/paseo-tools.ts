@@ -9,6 +9,8 @@ import { AgentDirectory } from "../directory.js";
 import { ContextPolicySchema } from "@getpaseo/protocol/agent-context-policy";
 import { resolveAgentProfile } from "../create-agent/profile.js";
 import { stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import type { PeerSend, PeerReceipt } from "../peer-messages.js";
 import { z } from "zod";
 import { ensureValidJson } from "../../json-utils.js";
 import type { Logger } from "pino";
@@ -69,13 +71,7 @@ import {
   serializeSnapshotWithMetadata,
   toScheduleSummary,
 } from "../mcp-shared.js";
-import {
-  type PromptDispatchDisposition,
-  sendPromptToAgent,
-  setupFinishNotification,
-  setupFinishWait,
-  waitForAgentRunStartWithTimeout,
-} from "../agent-prompt.js";
+import { setupFinishWait } from "../agent-prompt.js";
 import { respondToAgentPermission } from "../permission-response.js";
 import {
   archiveAgentCommand,
@@ -113,6 +109,7 @@ import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
 export interface PaseoToolHostDependencies {
   serverId?: string;
   hosts?: () => ToolHosts;
+  peerSend?: (input: PeerSend, callerAgentId: string) => Promise<PeerReceipt>;
   agentManager: AgentManager;
   agentStorage: AgentStorage;
   terminalManager?: TerminalManager | null;
@@ -577,7 +574,6 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
     ["create_agent", "createAgent"],
     ["create_workspace", "createWorkspace"],
     ["list_workspaces", "listWorkspaces"],
-    ["send_agent_prompt", "sendPrompt"],
     ["get_agent_status", "getStatus"],
     ["get_agent_activity", "getActivity"],
     ["list_agents", "listAgents"],
@@ -595,7 +591,6 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       createWorkspace: (args, context) =>
         localHostOperations.get("create_workspace")!(args, context),
       listWorkspaces: (args, context) => localHostOperations.get("list_workspaces")!(args, context),
-      sendPrompt: (args, context) => localHostOperations.get("send_agent_prompt")!(args, context),
       getStatus: (args, context) => localHostOperations.get("get_agent_status")!(args, context),
       getActivity: (args, context) => localHostOperations.get("get_agent_activity")!(args, context),
       listAgents: (args, context) => localHostOperations.get("list_agents")!(args, context),
@@ -641,6 +636,15 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       return;
     }
     const operation = hostTools.get(name as Parameters<typeof hostTools.get>[0]);
+    if (name === "send_agent_prompt") {
+      config = {
+        ...config,
+        inputSchema: {
+          ...(config.inputSchema as z.ZodRawShape),
+          serverId: z.string().min(1).optional().describe("Destination server ID from list_hosts"),
+        },
+      };
+    }
     if (operation) {
       localHostOperations.set(name, handler);
       const original = config.inputSchema;
@@ -667,8 +671,6 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           let childAgentId: string | undefined;
           if (name === "create_agent") {
             childAgentId = (response.structuredContent as { agentId: string }).agentId;
-          } else if (name === "send_agent_prompt" && destination !== options.serverId) {
-            childAgentId = input.agentId as string;
           }
           if (childAgentId && callerAgentId && input.notifyOnFinish !== false) {
             setupFinishWait({
@@ -2013,81 +2015,64 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
     {
       title: "Send agent prompt",
       description:
-        "Send a task and return after acceptance. Agent messages steer the active turn by default; human messages interrupt. Set interrupt to true to interrupt or false to queue. Calling agents receive finish notifications by default.",
+        "Send a peer message through the calling daemon. Messages queue by default; set interrupt to true to interrupt the active turn.",
       inputSchema: sendAgentPromptInputSchema,
       outputSchema: {
         success: z.boolean(),
         disposition: z.enum(["turn_started", "out_of_band", "steered", "queued"]).optional(),
-        status: AgentStatusEnum,
+        status: AgentStatusEnum.optional(),
         guidance: z.string().optional(),
       },
     },
-    async ({
-      agentId,
-      prompt,
-      sessionMode,
-      interrupt,
-      notifyOnFinish = Boolean(callerAgentId),
-    }) => {
-      let stopNotification: (() => void) | undefined;
-      function armFinishNotification(disposition: PromptDispatchDisposition): void {
-        if (!callerAgentId || !notifyOnFinish || disposition === "queued") {
-          return;
-        }
-        stopNotification = setupFinishNotification({
+    async ({ agentId, prompt, sessionMode, interrupt, notifyOnFinish = true, serverId }) => {
+      if (!callerAgentId || !options.peerSend || !options.serverId) {
+        throw new Error(
+          "send_agent_prompt requires an agent-bound runtime; standalone MCP cannot send peer messages",
+        );
+      }
+      const destination = serverId ?? options.serverId;
+      const receipt = await options.peerSend(
+        {
+          senderAgentId: callerAgentId,
+          serverId: destination,
+          recipientAgentId: agentId,
+          text: prompt,
+          clientMessageId: randomUUID(),
+          activeTurnBehavior: interrupt === true ? "interrupt" : "queue",
+          sessionMode,
+        },
+        callerAgentId,
+      );
+      if (notifyOnFinish) {
+        setupFinishWait({
           agentManager,
           agentStorage,
-          childAgentId: agentId,
-          childServerId: options.serverId,
+          originServerId: options.serverId,
+          childServerId: destination,
+          childAgentId: receipt.recipientAgentId,
           callerAgentId,
-          waitForTurnStart: disposition === "turn_started",
           logger: childLogger,
+          wait: (signal) =>
+            hostResolver.use(destination, (host) => host.wait(receipt.recipientAgentId, signal)),
+          afterPermission: (requestId, signal) =>
+            hostResolver.use(destination, (host) =>
+              waitForPermissionChange(host, receipt.recipientAgentId, requestId, signal),
+            ),
         });
       }
-
-      let activeTurnBehavior: "interrupt" | "queue" | undefined;
-      if (interrupt !== undefined) activeTurnBehavior = interrupt ? "interrupt" : "queue";
-      const notifying = Boolean(callerAgentId && notifyOnFinish);
-      const { disposition } = await sendPromptToAgent({
-        agentManager,
-        agentStorage,
-        agentId,
-        prompt,
-        source: callerAgentId ? { kind: "agent-message", agentId: callerAgentId } : undefined,
-        sessionMode,
-        activeTurnBehavior,
-        queuedFinishNotification: notifying && callerAgentId ? { callerAgentId } : undefined,
-        onDispatch: armFinishNotification,
-        logger: childLogger,
-      }).catch((error) => {
-        stopNotification?.();
-        throw error;
-      });
-
-      // Return once the provider has accepted the turn, so the status reports it running.
-      if (disposition === "turn_started") {
-        await waitForAgentRunStartWithTimeout(agentManager, agentId).catch((error) => {
-          stopNotification?.();
-          throw error;
-        });
-      }
-      const currentSnapshot = agentManager.getAgent(agentId);
-
-      const responseData = {
-        success: true,
-        disposition,
-        status: currentSnapshot?.lifecycle ?? "idle",
-        guidance: notifying
-          ? PROMPTED_AGENT_NOTIFICATION_GUIDANCE
-          : "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.",
-      };
-      const validJson = ensureValidJson(responseData);
-
-      const response = {
+      return {
         content: [],
-        structuredContent: validJson,
+        structuredContent: ensureValidJson({
+          success: true,
+          disposition: receipt.queued ? "queued" : "turn_started",
+          serverId: receipt.serverId,
+          agentId: receipt.recipientAgentId,
+          messageId: receipt.clientMessageId,
+          guidance: notifyOnFinish
+            ? PROMPTED_AGENT_NOTIFICATION_GUIDANCE
+            : "Dispatch acknowledged. Inspect this message by its message ID.",
+        }),
       };
-      return response;
     },
   );
 

@@ -14,6 +14,13 @@ const sourceSchema = z.discriminatedUnion("kind", [
     agentId: agentIdSchema,
     serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
+    replyTo: z
+      .object({
+        serverId: z.string().min(1),
+        agentId: z.string().min(1),
+        messageId: z.string().min(1),
+      })
+      .optional(),
   }),
   z.object({
     kind: z.literal("agent-notification"),
@@ -100,6 +107,10 @@ export function formatAgentMessage(
     : 'kind="user-message"';
   const title = source?.title ? ` source-agent-title="${escapeXml(source.title)}"` : "";
   const server = source?.serverId ? ` source-agent-server-id="${escapeXml(source.serverId)}"` : "";
+  const reply =
+    source?.kind === "agent-message" && source.replyTo
+      ? ` reply-server-id="${escapeXml(source.replyTo.serverId)}" reply-agent-id="${escapeXml(source.replyTo.agentId)}" reply-message-id="${escapeXml(source.replyTo.messageId)}"`
+      : "";
   const event = source?.kind === "agent-notification" ? ` event="${source.event}"` : "";
   // Keep delivery guidance separate from the sender's body during timeline projection.
   const interrupting = Boolean(source && options?.interrupting);
@@ -110,7 +121,7 @@ export function formatAgentMessage(
   const body = interrupting
     ? `${interruptionNotice(interruptedTools)}\n\n${message.text}`
     : message.text;
-  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${title}${server}${event}${delivery}>\n${escapeXml(body)}\n</paseo-system>`;
+  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${title}${server}${reply}${event}${delivery}>\n${escapeXml(body)}\n</paseo-system>`;
 }
 
 export function parseAgentMessage(text: string): AgentMessage | null {
@@ -156,6 +167,13 @@ export function parseAgentMessage(text: string): AgentMessage | null {
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
     serverId: attributes.get("source-agent-server-id"),
+    replyTo: attributes.has("reply-server-id")
+      ? {
+          serverId: attributes.get("reply-server-id"),
+          agentId: attributes.get("reply-agent-id"),
+          messageId: attributes.get("reply-message-id"),
+        }
+      : undefined,
   });
   if (!source.success) return null;
   return { id, source: source.data, text: body };

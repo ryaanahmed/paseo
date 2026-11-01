@@ -1,6 +1,7 @@
 import { AgentDirectory } from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
 import type { ConnectedHosts } from "./connected-hosts/index.js";
+import { PeerMessages, peerFailure } from "./agent/peer-messages.js";
 import { searchTimeline } from "./agent/chat-search/index.js";
 import type { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { BrowserAutomationHostCapabilitySchema } from "@getpaseo/protocol/browser-automation/capabilities";
@@ -446,6 +447,7 @@ type AgentMcpTransportFactory = () => Promise<unknown>;
 
 export interface SessionOptions {
   connectedHosts?: ConnectedHosts;
+  peerMessagesEnabled?: boolean;
   sourceId?: string;
   routed?: boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
@@ -681,6 +683,10 @@ interface ClientActivity {
 }
 
 export class Session {
+  private readonly peerMessages: PeerMessages | null;
+  // The 0.11.2 link authenticates an owner credential but does not bind it to a server ID.
+  // Keep cross-host peer delivery closed until that identity is supplied by admission.
+  private readonly routeOriginServerId: string | null = null;
   private readonly connectedHostSession: ConnectedHostSession | null;
   private routed = false;
   isRouted(): boolean {
@@ -889,6 +895,7 @@ export class Session {
     this.clientCapabilities = parseClientCapabilities(clientCapabilities);
     this.sessionId = uuidv4();
     this.hostSourceId = hostSource(options);
+    this.peerMessages = createPeerMessages(options, agentManager, agentStorage, logger);
     this.connectedHostSession = createHostSession(options, this);
     this.onMessage = onMessage;
     this.onMessageToSource = onMessageToSource
@@ -2351,7 +2358,7 @@ export class Session {
 
   private async dispatchInboundMessage(msg: SessionInboundMessage, source?: object): Promise<void> {
     const promise =
-      this.connectedHostSession?.dispatch(msg) ??
+      this.dispatchPeerOrHostMessage(msg) ??
       this.dispatchSubscriptionMessage(msg, source) ??
       this.dispatchVoiceAndControlMessage(msg) ??
       this.dispatchAgentObservationMessage(msg, source) ??
@@ -2370,6 +2377,63 @@ export class Session {
       this.dispatchScheduleMessage(msg) ??
       this.dispatchMiscMessage(msg);
     if (promise) await promise;
+  }
+
+  private dispatchPeerOrHostMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    return this.dispatchPeerMessage(msg) ?? this.connectedHostSession?.dispatch(msg);
+  }
+
+  private dispatchPeerMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (msg.type !== "agent.peer.send.request" && msg.type !== "agent.peer.deliver.request") {
+      return;
+    }
+    return (async () => {
+      try {
+        if (msg.type === "agent.peer.send.request") {
+          if (!this.peerMessages)
+            throw peerFailure(
+              "unsupported_capability",
+              "Peer messages are unavailable on this daemon",
+            );
+          if (this.isRouted())
+            throw peerFailure(
+              "permission_denied",
+              "A routed session cannot originate another host hop",
+            );
+          const receipt = await this.peerMessages.send(msg, {
+            permissions: this.getPermissions(),
+            sourceId: this.getHostSourceId(),
+            originSessionId: this.sessionId,
+          });
+          this.emit({
+            type: "agent.peer.send.response",
+            payload: { requestId: msg.requestId, ...receipt },
+          });
+        } else {
+          if (!this.peerMessages)
+            throw peerFailure(
+              "unsupported_capability",
+              "Peer messages are unavailable on this daemon",
+            );
+          const receipt = await this.peerMessages.deliver(msg, this.routeOriginServerId);
+          this.emit({
+            type: "agent.peer.deliver.response",
+            payload: { requestId: msg.requestId, ...receipt },
+          });
+        }
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            error: failure.message,
+            code: peerErrorCode(failure),
+          },
+        });
+      }
+    })();
   }
 
   private dispatchAgentObservationMessage(
@@ -9000,4 +9064,28 @@ function createHostSession(options: SessionOptions, session: Session): Connected
 
 function hostSource(options: SessionOptions): string {
   return options.sourceId ?? "owner";
+}
+
+function createPeerMessages(
+  options: SessionOptions,
+  agentManager: AgentManager,
+  agentStorage: AgentStorage,
+  logger: pino.Logger,
+): PeerMessages | null {
+  if (!options.peerMessagesEnabled || !options.connectedHosts || !options.serverId) return null;
+  return new PeerMessages(
+    options.serverId,
+    options.connectedHosts,
+    agentManager,
+    agentStorage,
+    options.messageReceipts,
+    logger,
+  );
+}
+
+function peerErrorCode(failure: Error): string {
+  if ("code" in failure && typeof failure.code === "string") return failure.code;
+  if (failure.message === "agent_request_key_conflict") return "message_id_conflict";
+  if (failure.message === "agent_request_outcome_unknown") return "outcome_unknown";
+  return "peer_send_failed";
 }

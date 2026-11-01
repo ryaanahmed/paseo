@@ -10,6 +10,7 @@ import { addSendOptions, runSendCommand } from "./send.js";
 vi.mock("../../utils/client.js", () => ({ connectToDaemon: vi.fn() }));
 
 const daemonTarget = { kind: "endpoint", host: "localhost:6768" } as const;
+const localTarget = { kind: "instance", home: "/tmp/paseo-peer-test" } as const;
 
 function recordingClient() {
   const client = new DaemonClient({ url: "ws://localhost:6768", clientId: "send-test" });
@@ -77,14 +78,76 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it.each(["", "   "])(
+  "rejects a missing local peer sender before connecting (%j)",
+  async (value) => {
+    vi.stubEnv("PASEO_AGENT_ID", value);
+    await expect(
+      runSendCommand("recipient", "hello", { daemonTarget: localTarget }, new Command()),
+    ).rejects.toMatchObject({ code: "PEER_SENDER_REQUIRED" });
+    expect(connectToDaemon).not.toHaveBeenCalled();
+  },
+);
+
+it("rejects a remote endpoint as the peer origin", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "sender");
+  await expect(
+    runSendCommand("recipient", "hello", { daemonTarget }, new Command()),
+  ).rejects.toMatchObject({ code: "PEER_ORIGIN_REQUIRED" });
+  expect(connectToDaemon).not.toHaveBeenCalled();
+});
+
+it("rejects a sender ID that does not resolve exactly on the origin", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "different-agent");
+  const client = recordingClient();
+  const sendPeer = vi.spyOn(client.client, "sendPeerMessage");
+  await expect(
+    runSendCommand("recipient", "hello", { daemonTarget: localTarget }, new Command()),
+  ).rejects.toMatchObject({ code: "SEND_REJECTED" });
+  expect(sendPeer).not.toHaveBeenCalled();
+});
+
+it("submits a queued peer message through the local origin with a stable ID", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "resolved-recipient");
+  const client = recordingClient();
+  vi.spyOn(client.client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId: "srv_origin",
+  } as ReturnType<DaemonClient["getLastServerInfoMessage"]>);
+  const sendPeer = vi.spyOn(client.client, "sendPeerMessage").mockResolvedValue({
+    requestId: "request",
+    serverId: "srv_destination",
+    recipientAgentId: "remote-recipient",
+    clientMessageId: "accepted",
+    queued: true,
+  });
+  const result = await runSendCommand(
+    "remote-recipient",
+    "hello",
+    { daemonTarget: localTarget, server: "srv_destination", wait: false },
+    new Command(),
+  );
+  expect(sendPeer).toHaveBeenCalledWith({
+    senderAgentId: "resolved-recipient",
+    serverId: "srv_destination",
+    recipientAgentId: "remote-recipient",
+    text: "hello",
+    clientMessageId: expect.any(String),
+    activeTurnBehavior: "queue",
+    images: undefined,
+  });
+  expect(result.data).toMatchObject({ status: "queued", agentId: "remote-recipient" });
+  expect(client.send).not.toHaveBeenCalled();
+});
+
 it.each([
   { sourceAgentId: "", activeTurnBehavior: "interrupt" },
   { sourceAgentId: "sender", activeTurnBehavior: "steer" },
   { sourceAgentId: " sender ", activeTurnBehavior: "steer" },
   { sourceAgentId: "   ", activeTurnBehavior: "interrupt" },
 ])(
-  "uses $activeTurnBehavior for source $sourceAgentId and reports acceptance",
-  async ({ sourceAgentId, activeTurnBehavior }) => {
+  "explicit human send ignores source $sourceAgentId and reports acceptance",
+  async ({ sourceAgentId }) => {
     vi.stubEnv("PASEO_AGENT_ID", sourceAgentId);
     const client = recordingClient();
     client.send.mockResolvedValue({
@@ -96,13 +159,12 @@ it.each([
     const result = await runSendCommand(
       "recipient",
       "hello",
-      { daemonTarget, wait: false },
+      { daemonTarget, asUser: true, wait: false },
       new Command(),
     );
     expect(client.send).toHaveBeenCalledWith("resolved-recipient", "hello", {
       images: undefined,
-      sourceAgentId: sourceAgentId.trim() || undefined,
-      activeTurnBehavior,
+      activeTurnBehavior: "interrupt",
       messageId: expect.any(String),
     });
     expect(result.data).toEqual({
@@ -132,20 +194,17 @@ it.each(["interrupt", "steer", "queue"] as const)(
     const result = await runSendCommand(
       "recipient",
       "urgent",
-      { daemonTarget, [activeTurnBehavior]: true, wait: false },
+      { daemonTarget, asUser: true, [activeTurnBehavior]: true, wait: false },
       new Command(),
     );
-    expect(client.send.mock.calls[0]?.[2]).toMatchObject({
-      sourceAgentId: sourceAgentId || undefined,
-      activeTurnBehavior,
-    });
+    expect(client.send.mock.calls[0]?.[2]).toMatchObject({ activeTurnBehavior });
     expect(result.data.status).toBe("sent");
     expect(client.wait).not.toHaveBeenCalled();
   },
 );
 
 it.each([
-  { sourceAgentId: "sender", options: {}, status: "sent" },
+  { sourceAgentId: "sender", options: {}, status: "completed" },
   { sourceAgentId: "", options: { steer: true }, status: "sent" },
   { sourceAgentId: "sender", options: { interrupt: true }, status: "completed" },
   { sourceAgentId: "", options: {}, status: "completed" },
@@ -157,7 +216,7 @@ it.each([
     const result = await runSendCommand(
       "recipient",
       "Coordination update",
-      { daemonTarget, ...options, wait: true },
+      { daemonTarget, asUser: true, ...options, wait: true },
       new Command(),
     );
     expect(client.wait).toHaveBeenCalledWith("resolved-recipient", 600000);
@@ -185,7 +244,7 @@ it("waits for its own queued submission across an unrelated turn finishing", asy
   const pending = runSendCommand(
     "recipient",
     "next",
-    { daemonTarget, queue: true },
+    { daemonTarget, asUser: true, queue: true },
     new Command(),
   ).then((result) => {
     finished = true;
@@ -220,7 +279,7 @@ it.each(["failed", "canceled", "unknown"] as const)(
     const result = await runSendCommand(
       "recipient",
       "next",
-      { daemonTarget, queue: true },
+      { daemonTarget, asUser: true, queue: true },
       new Command(),
     );
     expect(result.data).toMatchObject({
@@ -234,7 +293,12 @@ it.each(["failed", "canceled", "unknown"] as const)(
 it("times out while the exact submission remains pending instead of declaring idle success", async () => {
   vi.useFakeTimers();
   const client = recordingClient();
-  const pending = runSendCommand("recipient", "next", { daemonTarget, queue: true }, new Command());
+  const pending = runSendCommand(
+    "recipient",
+    "next",
+    { daemonTarget, asUser: true, queue: true },
+    new Command(),
+  );
   await vi.advanceTimersByTimeAsync(600000);
   expect((await pending).data).toMatchObject({ status: "timeout", messageId: expect.any(String) });
   expect(client.wait).not.toHaveBeenCalled();
@@ -257,7 +321,7 @@ it("preserves durable acceptance when the connection drops while observing execu
   const result = await runSendCommand(
     "recipient",
     "next",
-    { daemonTarget, queue: true },
+    { daemonTarget, asUser: true, queue: true },
     new Command(),
   );
   expect(result.data).toEqual({
@@ -281,7 +345,7 @@ it("retains the exact submission identity when durable enqueue succeeds but its 
   const result = await runSendCommand(
     "recipient-prefix",
     "next",
-    { daemonTarget, queue: true },
+    { daemonTarget, asUser: true, queue: true },
     new Command(),
   );
   expect(client.fetch).toHaveBeenCalledWith({ agentId: "recipient-prefix" });
@@ -308,7 +372,12 @@ it("retains the exact submission identity when durable enqueue succeeds but its 
 it("distinguishes explicit rejection from uncertain submission and preserves its attempted identity", async () => {
   const client = recordingClient();
   client.send.mockRejectedValue(new AgentMessageRejectedError("Update the Paseo host"));
-  const pending = runSendCommand("recipient", "next", { daemonTarget, queue: true }, new Command());
+  const pending = runSendCommand(
+    "recipient",
+    "next",
+    { daemonTarget, asUser: true, queue: true },
+    new Command(),
+  );
   await expect(pending).rejects.toMatchObject({
     code: "SEND_REJECTED",
     message: "Update the Paseo host",
