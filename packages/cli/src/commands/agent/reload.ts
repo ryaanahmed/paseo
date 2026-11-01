@@ -36,18 +36,23 @@ export type AgentReloadCommandResult = SingleResult<AgentReloadResult>;
 
 type ReloadClient = Pick<
   Awaited<ReturnType<typeof connectToDaemon>>,
-  "fetchAgents" | "refreshAgent"
+  "fetchAgent" | "fetchAgents" | "refreshAgent"
 >;
 
 export async function reloadAgent(
   client: ReloadClient,
   agentIdArg: string,
 ): Promise<AgentReloadResult> {
-  const agentsPayload = await client.fetchAgents({
-    filter: { includeArchived: true, includeBackground: true },
-  });
-  const agents = agentsPayload.entries.map((entry) => entry.agent);
-  const agentId = resolveAgentId(agentIdArg, agents);
+  // Exact IDs bypass the paginated listing, including archived background workers.
+  const exact = await client.fetchAgent({ agentId: agentIdArg });
+  let agentId = exact?.agent.id;
+  if (!agentId) {
+    const agentsPayload = await client.fetchAgents({
+      filter: { includeArchived: true, includeBackground: true },
+    });
+    const agents = agentsPayload.entries.map((entry) => entry.agent);
+    agentId = resolveAgentId(agentIdArg, agents) ?? undefined;
+  }
   if (!agentId) {
     const error: CommandError = {
       code: "AGENT_NOT_FOUND",
