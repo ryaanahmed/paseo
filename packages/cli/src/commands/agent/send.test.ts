@@ -304,13 +304,67 @@ it("times out while the exact submission remains pending instead of declaring id
   expect(client.wait).not.toHaveBeenCalled();
 });
 
-it("accepts --interrupt with --no-wait and defaults to waiting", () => {
+it("accepts --interrupt with --no-wait and leaves waiting mode to the sender type", () => {
   const defaultCommand = addSendOptions(new Command());
   defaultCommand.parse(["recipient", "hello"], { from: "user" });
-  expect(defaultCommand.opts().wait).toBe(true);
+  expect(defaultCommand.opts().wait).toBeUndefined();
   const command = addSendOptions(new Command());
   command.parse(["recipient", "hello", "--interrupt", "--no-wait"], { from: "user" });
   expect(command.opts()).toMatchObject({ interrupt: true, wait: false });
+});
+
+it("acknowledges remote peers by default and preserves an explicit message ID", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "resolved-recipient");
+  const client = recordingClient();
+  vi.spyOn(client.client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId: "srv_origin",
+  } as ReturnType<DaemonClient["getLastServerInfoMessage"]>);
+  const sendPeer = vi.spyOn(client.client, "sendPeerMessage").mockResolvedValue({
+    requestId: "request",
+    serverId: "srv_destination",
+    recipientAgentId: "remote-recipient",
+    clientMessageId: "stable-retry-id",
+    queued: true,
+  });
+  const result = await runSendCommand(
+    "remote-recipient",
+    "hello",
+    {
+      daemonTarget: localTarget,
+      server: "srv_destination",
+      messageId: "stable-retry-id",
+    },
+    new Command(),
+  );
+  expect(sendPeer).toHaveBeenCalledWith(
+    expect.objectContaining({ clientMessageId: "stable-retry-id" }),
+  );
+  expect(result.data).toMatchObject({ status: "queued", messageId: "stable-retry-id" });
+  expect(client.execution).not.toHaveBeenCalled();
+});
+
+it("rejects explicit remote waiting before submitting a peer message", async () => {
+  vi.stubEnv("PASEO_AGENT_ID", "resolved-recipient");
+  const client = recordingClient();
+  vi.spyOn(client.client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId: "srv_origin",
+  } as ReturnType<DaemonClient["getLastServerInfoMessage"]>);
+  const sendPeer = vi.spyOn(client.client, "sendPeerMessage");
+  await expect(
+    runSendCommand(
+      "remote-recipient",
+      "hello",
+      {
+        daemonTarget: localTarget,
+        server: "srv_destination",
+        wait: true,
+      },
+      new Command(),
+    ),
+  ).rejects.toMatchObject({ code: "REMOTE_WAIT_UNAVAILABLE" });
+  expect(sendPeer).not.toHaveBeenCalled();
 });
 
 it("preserves durable acceptance when the connection drops while observing execution", async () => {

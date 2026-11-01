@@ -1,5 +1,4 @@
 import { AgentMessageRejectedError } from "@getpaseo/client/internal/daemon-client";
-import { createPaseoApi } from "@getpaseo/client";
 import { randomUUID } from "node:crypto";
 import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import type { ActiveTurnBehavior } from "@getpaseo/protocol/messages";
@@ -41,6 +40,7 @@ export interface AgentSendOptions extends CommandOptions {
   steer?: boolean;
   queue?: boolean;
   server?: string;
+  messageId?: string;
   asUser?: boolean;
   image?: string[];
   prompt?: string;
@@ -63,6 +63,7 @@ export function addSendOptions(cmd: Command): Command {
     .option("--prompt-file <path>", "Read the message from a UTF-8 text file")
     .option("--image <path>", "Attach image(s) to the message", collectMultiple, [])
     .option("--server <id>", "Connected destination server ID (defaults to this daemon)")
+    .option("--message-id <id>", "Stable peer message ID for an explicit retry or reconciliation")
     .option("--as-user", "Send through the legacy human message path")
     .option("--interrupt", "Interrupt the active turn (default for human messages)")
     .addOption(
@@ -77,8 +78,8 @@ export function addSendOptions(cmd: Command): Command {
         "steer",
       ]),
     )
-    .option("--wait", "Wait for this message to finish", true)
-    .option("--no-wait", "Return after acceptance without waiting for completion");
+    .option("--wait", "Wait for a local message to finish; unavailable for remote peer sends")
+    .option("--no-wait", "Return after acceptance without waiting for completion (peer default)");
 }
 
 /**
@@ -331,30 +332,6 @@ async function submitPeerMessage(input: {
   };
 }
 
-async function waitForQueuedPeer(input: {
-  client: ConnectedClient;
-  serverId: string;
-  agentId: string;
-  messageId: string;
-}): Promise<AgentSendResult> {
-  const api = createPaseoApi(input.client);
-  try {
-    const destination = await api.hosts.client(input.serverId);
-    try {
-      return await waitForQueuedMessage({
-        getExecution: (agentId, id) =>
-          destination.agents.ref(agentId).execution({ kind: "submission", clientMessageId: id }),
-        agentId: input.agentId,
-        messageId: input.messageId,
-      });
-    } finally {
-      await destination.dispose();
-    }
-  } finally {
-    await api.dispose();
-  }
-}
-
 async function waitForAcceptedMessage(input: {
   client: ConnectedClient;
   submitted: SubmittedMessage;
@@ -362,29 +339,13 @@ async function waitForAcceptedMessage(input: {
   activeTurnBehavior: ActiveTurnBehavior;
   asUser: boolean;
 }): Promise<AgentSendResult> {
-  if (input.activeTurnBehavior === "queue") {
-    if (!input.asUser) {
-      return waitForQueuedPeer({
-        client: input.client,
-        serverId: input.submitted.serverId,
-        agentId: input.submitted.agentId,
-        messageId: input.messageId,
-      });
-    }
+  if (!input.asUser || input.activeTurnBehavior === "queue") {
     return waitForQueuedMessage({
       getExecution: (agentId, id) =>
         input.client.getAgentExecution(agentId, { kind: "submission", clientMessageId: id }),
       agentId: input.submitted.agentId,
       messageId: input.messageId,
     });
-  }
-  if (!input.asUser) {
-    return {
-      agentId: input.submitted.agentId,
-      messageId: input.messageId,
-      status: "sent",
-      message: "Peer message accepted; completion of this turn was not independently verified",
-    };
   }
   const state = await input.client.waitForFinish(input.submitted.agentId, 600000);
   return {
@@ -403,6 +364,12 @@ function validateAgentId(agentIdArg: string): void {
 }
 
 function validateSendContext(options: AgentSendOptions, sourceAgentId: string | undefined): void {
+  if (options.messageId !== undefined && !options.messageId.trim()) {
+    throw {
+      code: "INVALID_MESSAGE_ID",
+      message: "--message-id must be nonempty",
+    } satisfies CommandError;
+  }
   if (!options.asUser && !sourceAgentId) {
     throw {
       code: "PEER_SENDER_REQUIRED",
@@ -421,6 +388,25 @@ function validateSendContext(options: AgentSendOptions, sourceAgentId: string | 
       message: "--server selects a peer destination; use --host for an explicit human target.",
     } satisfies CommandError;
   }
+}
+
+function validatePeerWait(options: AgentSendOptions, originServerId: string | undefined): void {
+  if (
+    !options.asUser &&
+    options.wait === true &&
+    options.server &&
+    options.server !== originServerId
+  ) {
+    throw {
+      code: "REMOTE_WAIT_UNAVAILABLE",
+      message:
+        "Remote peer completion cannot be observed with this host link. Omit --wait to receive an acceptance receipt.",
+    } satisfies CommandError;
+  }
+}
+
+function shouldWaitForSend(options: AgentSendOptions): boolean {
+  return options.wait ?? Boolean(options.asUser);
 }
 
 export async function runSendCommand(
@@ -443,11 +429,12 @@ export async function runSendCommand(
   let accepted: { agentId: string; messageId: string } | null = null;
 
   try {
+    validatePeerWait(options, client.getLastServerInfoMessage()?.serverId);
     // Read image files if provided
     const images =
       options.image && options.image.length > 0 ? await readImageFiles(options.image) : undefined;
 
-    const messageId = randomUUID();
+    const messageId = options.messageId ?? randomUUID();
     const activeTurnBehavior = resolveDeliveryBehavior(options, Boolean(options.asUser));
     const submitted = options.asUser
       ? await submitHumanMessage({
@@ -477,7 +464,7 @@ export async function runSendCommand(
     accepted = { agentId: submitted.agentId, messageId };
 
     // If --no-wait, return immediately
-    if (options.wait === false) {
+    if (!shouldWaitForSend(options)) {
       return {
         type: "single",
         data: buildAcceptedSendResult({

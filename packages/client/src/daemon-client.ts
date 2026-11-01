@@ -241,6 +241,7 @@ function compatibleBearerPassword(password: string | null): string | null {
 type HelloAuth =
   | { kind: "password"; password: string }
   | { kind: "localCredential"; token: string }
+  | { kind: "hostLink"; token: string }
   | undefined;
 
 export type DaemonAuthFailureReason = "password_required" | "incorrect_password";
@@ -270,6 +271,12 @@ function chooseConnectionAuth(
   config: DaemonClientConfig,
   localCredential: string | undefined,
 ): { helloAuth: HelloAuth; headers: Record<string, string>; protocols?: string[] } {
+  if (config.hostLinkCredential) {
+    if (config.password || config.authHeader || config.localCredential)
+      throw new Error("Host-link credential cannot be combined with owner credentials");
+    if (!localCredential) throw new Error("Host-link credential is unavailable");
+    return { helloAuth: { kind: "hostLink", token: localCredential }, headers: {} };
+  }
   const password = normalizePassword(config.password);
   let helloAuth: HelloAuth;
   if (localCredential) helloAuth = { kind: "localCredential", token: localCredential };
@@ -289,7 +296,7 @@ function chooseConnectionAuth(
 function resolveConnectionAuth(
   config: DaemonClientConfig,
 ): ReturnType<typeof chooseConnectionAuth> | Promise<ReturnType<typeof chooseConnectionAuth>> {
-  const resolution = config.localCredential?.();
+  const resolution = (config.hostLinkCredential ?? config.localCredential)?.();
   if (resolution instanceof Promise) {
     return resolution.then((credential) => chooseConnectionAuth(config, credential));
   }
@@ -412,6 +419,7 @@ export interface DaemonClientConfig {
   runtimeGeneration?: number | null;
   password?: string;
   localCredential?: () => string | undefined | Promise<string | undefined>;
+  hostLinkCredential?: () => string | undefined | Promise<string | undefined>;
   authHeader?: string;
   suppressSendErrors?: boolean;
   transportFactory?: DaemonTransportFactory;
@@ -3771,6 +3779,29 @@ export class DaemonClient {
     return this.sendCorrelatedSessionRequest({
       message: { type: "agent.peer.deliver.request", ...input },
       responseType: "agent.peer.deliver.response",
+    });
+  }
+
+  issueHostLink(
+    expectedOriginServerId: string,
+  ): Promise<CorrelatedResponsePayload<"host-link.issue.response">> {
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "host-link.issue.request", expectedOriginServerId },
+      responseType: "host-link.issue.response",
+    });
+  }
+
+  listHostLinks(): Promise<CorrelatedResponsePayload<"host-link.list.response">> {
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "host-link.list.request" },
+      responseType: "host-link.list.response",
+    });
+  }
+
+  revokeHostLink(grantId: string): Promise<CorrelatedResponsePayload<"host-link.revoke.response">> {
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "host-link.revoke.request", grantId },
+      responseType: "host-link.revoke.response",
     });
   }
 

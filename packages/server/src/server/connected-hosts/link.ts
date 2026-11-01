@@ -62,10 +62,15 @@ export class DaemonLinkEndpoint {
     private readonly parent: {
       identity: string;
       permissions(): readonly DaemonPermission[];
+      peerOriginServerId(): string | null;
       routed(): boolean;
       bufferedAmount(): number | null;
       delivery: SessionDelivery;
-      admit(socket: VirtualHostSocket, permissions: readonly DaemonPermission[]): Promise<void>;
+      admit(
+        socket: VirtualHostSocket,
+        permissions: readonly DaemonPermission[],
+        originServerId: string | null,
+      ): Promise<void>;
     },
   ) {}
   handles(message: SessionInboundMessage): boolean {
@@ -104,7 +109,10 @@ export class DaemonLinkEndpoint {
       });
       const id = owner.id;
       // Capture actual authenticated authority. The caller hello can only reduce it.
-      const ceiling = [...this.parent.permissions()];
+      const originServerId = this.parent.peerOriginServerId();
+      const ceiling: DaemonPermission[] = originServerId
+        ? ["peer.deliver"]
+        : [...this.parent.permissions()];
       socket = new VirtualHostSocket(
         async (data) => {
           const output: SessionOutboundMessage | null =
@@ -155,6 +163,7 @@ export class DaemonLinkEndpoint {
           return JSON.stringify({
             ...hello,
             auth: undefined,
+            producer: originServerId ? undefined : hello.producer,
             routed: true,
             clientId: `link-${createHash("sha256")
               .update(JSON.stringify([this.parent.identity, hello.clientId]))
@@ -164,7 +173,7 @@ export class DaemonLinkEndpoint {
       );
       this.channels.set(id, { scopeId: message.channelId, socket });
       try {
-        await this.parent.admit(socket, ceiling);
+        await this.parent.admit(socket, ceiling, originServerId);
         if (this.closed || socket.readyState !== 1) {
           socket.close();
           return;

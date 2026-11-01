@@ -20,7 +20,11 @@ export function parseDaemonPermissions(values: readonly string[]): DaemonPermiss
   return permissions;
 }
 
-export const OWNER_PERMISSIONS: readonly DaemonPermission[] = DAEMON_PERMISSIONS;
+// Existing owner clients receive the original permission vocabulary in server_info.
+// Host-link rights are reserved for credential-bound link sessions.
+export const OWNER_PERMISSIONS: readonly DaemonPermission[] = DAEMON_PERMISSIONS.filter(
+  (permission) => permission !== "host.link" && permission !== "peer.deliver",
+);
 
 export class SessionAuthorization {
   private permissions: ReadonlySet<DaemonPermission>;

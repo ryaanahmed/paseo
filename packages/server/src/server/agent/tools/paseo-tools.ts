@@ -1252,9 +1252,8 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
     notifyOnFinish: z
       .boolean()
       .optional()
-      .default(true)
       .describe(
-        "Get notified when the prompted agent finishes, errors, or needs permission. Set false only for truly fire-and-forget prompts.",
+        "Get notified when a local prompted agent finishes, errors, or needs permission. Remote peer completion observation is unavailable.",
       ),
   };
   const topLevelSendAgentPromptInputSchema = {
@@ -2024,26 +2023,40 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         guidance: z.string().optional(),
       },
     },
-    async ({ agentId, prompt, sessionMode, interrupt, notifyOnFinish = true, serverId }) => {
+    async ({ agentId, prompt, sessionMode, interrupt, notifyOnFinish, serverId }) => {
       if (!callerAgentId || !options.peerSend || !options.serverId) {
         throw new Error(
           "send_agent_prompt requires an agent-bound runtime; standalone MCP cannot send peer messages",
         );
       }
       const destination = serverId ?? options.serverId;
-      const receipt = await options.peerSend(
-        {
-          senderAgentId: callerAgentId,
-          serverId: destination,
-          recipientAgentId: agentId,
-          text: prompt,
-          clientMessageId: randomUUID(),
-          activeTurnBehavior: interrupt === true ? "interrupt" : "queue",
-          sessionMode,
-        },
-        callerAgentId,
-      );
-      if (notifyOnFinish) {
+      const wantsFinishNotification = notifyOnFinish ?? destination === options.serverId;
+      if (destination !== options.serverId && wantsFinishNotification)
+        throw new Error(
+          "Remote peer finish notifications are unavailable; set notifyOnFinish to false",
+        );
+      const clientMessageId = randomUUID();
+      let receipt: Awaited<ReturnType<NonNullable<typeof options.peerSend>>>;
+      try {
+        receipt = await options.peerSend(
+          {
+            senderAgentId: callerAgentId,
+            serverId: destination,
+            recipientAgentId: agentId,
+            text: prompt,
+            clientMessageId,
+            activeTurnBehavior: interrupt === true ? "interrupt" : "queue",
+            sessionMode,
+          },
+          callerAgentId,
+        );
+      } catch (error) {
+        throw new Error(
+          `Peer submission failed or its acceptance is unknown. Destination ${destination}, recipient ${agentId}, message ID ${clientMessageId}. Check this ID before retrying; keep the same ID for an explicit retry. ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+      if (wantsFinishNotification) {
         setupFinishWait({
           agentManager,
           agentStorage,
@@ -2068,7 +2081,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           serverId: receipt.serverId,
           agentId: receipt.recipientAgentId,
           messageId: receipt.clientMessageId,
-          guidance: notifyOnFinish
+          guidance: wantsFinishNotification
             ? PROMPTED_AGENT_NOTIFICATION_GUIDANCE
             : "Dispatch acknowledged. Inspect this message by its message ID.",
         }),

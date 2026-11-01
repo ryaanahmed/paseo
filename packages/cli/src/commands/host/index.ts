@@ -1,4 +1,6 @@
 import { Command } from "commander";
+import { writeFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import type { HostSummary, HostUpdate } from "@getpaseo/client";
 import {
   withOutput,
@@ -30,6 +32,9 @@ function metadata(values: string[] = []): Record<string, string> {
   );
 }
 interface Options extends CommandOptions {
+  credentialFile?: string;
+  originServerId?: string;
+  output?: string;
   label?: string;
   meta?: string[];
   removeMeta?: string[];
@@ -48,6 +53,7 @@ async function run(
         type: "single",
         data: await client.addHost({
           connection: id!,
+          credentialFile: options.credentialFile,
           label: options.label,
           metadata: metadata(options.meta),
         }),
@@ -70,6 +76,7 @@ async function run(
     if (action === "enable" || action === "disable") patch.enabled = action === "enable";
     if (options.label !== undefined) patch.label = options.label || null;
     if (options.connection !== undefined) patch.connection = options.connection;
+    if (options.credentialFile !== undefined) patch.credentialFile = options.credentialFile;
     if (options.replaceIdentity) patch.replaceIdentity = true;
     if (options.meta?.length || options.removeMeta?.length) {
       patch.metadata = { ...host.metadata, ...metadata(options.meta) };
@@ -82,6 +89,92 @@ async function run(
 }
 export function createHostCommand(): Command {
   const host = new Command("host").description("Manage hosts connected to the selected daemon");
+  const grant = host.command("grant").description("Manage peer-only host-link grants");
+  addJsonAndDaemonHostOptions(
+    grant
+      .command("issue")
+      .requiredOption("--origin-server-id <id>", "Expected origin daemon identity")
+      .requiredOption("--output <absolute-path>", "New private token file"),
+  ).action(
+    withOutput<{ grantId: string; expectedOriginServerId: string; output: string }, []>(
+      async (options: Options, _command: Command) => {
+        const client = await connectToDaemon({ target: options.daemonTarget });
+        try {
+          if (!isAbsolute(options.output!)) throw new Error("Grant output path must be absolute");
+          const issued = await client.issueHostLink(options.originServerId!);
+          try {
+            await writeFile(options.output!, `${issued.token}\n`, { flag: "wx", mode: 0o600 });
+          } catch (error) {
+            await client.revokeHostLink(issued.grantId);
+            throw error;
+          }
+          return {
+            type: "single" as const,
+            data: {
+              grantId: issued.grantId,
+              expectedOriginServerId: options.originServerId!,
+              output: options.output!,
+            },
+            schema: {
+              idField: "grantId" as const,
+              columns: [
+                { header: "GRANT", field: "grantId" },
+                { header: "ORIGIN", field: "expectedOriginServerId" },
+                { header: "FILE", field: "output" },
+              ],
+            },
+          };
+        } finally {
+          await client.close();
+        }
+      },
+    ),
+  );
+  addJsonAndDaemonHostOptions(grant.command("ls")).action(
+    withOutput<{ id: string; expectedOriginServerId: string }, []>(
+      async (options: Options, _command: Command) => {
+        const client = await connectToDaemon({ target: options.daemonTarget });
+        try {
+          return {
+            type: "list" as const,
+            data: (await client.listHostLinks()).grants,
+            schema: {
+              idField: "id",
+              columns: [
+                { header: "GRANT", field: "id" },
+                { header: "ORIGIN", field: "expectedOriginServerId" },
+              ],
+            },
+          };
+        } finally {
+          await client.close();
+        }
+      },
+    ),
+  );
+  addJsonAndDaemonHostOptions(grant.command("revoke").argument("<grant-id>")).action(
+    withOutput<{ grantId: string; revoked: boolean }, [string]>(
+      async (grantId: string, options: Options, _command: Command) => {
+        const client = await connectToDaemon({ target: options.daemonTarget });
+        try {
+          const result = await client.revokeHostLink(grantId);
+          return {
+            type: "single" as const,
+            data: { grantId, revoked: result.revoked },
+            schema: {
+              idField: "grantId" as const,
+              columns: [
+                { header: "GRANT", field: "grantId" },
+                { header: "REVOKED", field: "revoked" },
+              ],
+            },
+          };
+        } finally {
+          await client.close();
+        }
+      },
+    ),
+  );
   addJsonAndDaemonHostOptions(
     host.command("ls").description("List saved hosts, including disabled and failed entries"),
   ).action(withOutput((options: Options, _command: Command) => run("ls", undefined, options)));
@@ -89,6 +182,7 @@ export function createHostCommand(): Command {
     host
       .command("add")
       .argument("<connection>")
+      .option("--credential-file <absolute-path>", "Private host-link token file, mode 600")
       .option("--label <name>")
       .option("--meta <key=value>", "Set metadata", collectMultiple, []),
   ).action(
@@ -102,6 +196,7 @@ export function createHostCommand(): Command {
       .argument("<registration-id>")
       .option("--label <name>")
       .option("--connection <connection>")
+      .option("--credential-file <absolute-path>", "Private host-link token file, mode 600")
       .option("--replace-identity", "Accept a new destination identity")
       .option("--meta <key=value>", "Replace supplied metadata keys", collectMultiple, [])
       .option("--remove-meta <key>", "Remove a metadata key", collectMultiple, []),

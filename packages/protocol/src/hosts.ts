@@ -3,6 +3,7 @@ import { z } from "zod";
 export const HostMetadataSchema = z.record(z.string().max(256), z.string().max(4096));
 export const HostAddSchema = z.object({
   connection: z.string().min(1).max(16384),
+  credentialFile: z.string().min(1).max(4096).optional(),
   label: z.string().max(256).optional(),
   metadata: HostMetadataSchema.optional(),
   sourceKey: z.string().min(1).max(256).optional(),
@@ -12,6 +13,7 @@ export const HostUpdateSchema = z.object({
   metadata: HostMetadataSchema.optional(),
   enabled: z.boolean().optional(),
   connection: z.string().min(1).max(16384).optional(),
+  credentialFile: z.string().min(1).max(4096).nullable().optional(),
   replaceIdentity: z.boolean().optional(),
 });
 export const HostSummarySchema = z.object({

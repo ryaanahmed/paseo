@@ -122,7 +122,8 @@ export function createToolHosts(
       });
       try {
         await client.connect();
-        return await action(client);
+        const result = await action(client);
+        return result;
       } finally {
         lifetime.abort();
         await client.close();

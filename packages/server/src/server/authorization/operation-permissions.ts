@@ -7,6 +7,9 @@ export type PermissionRequirement = DaemonPermission | readonly DaemonPermission
 
 const INBOUND_PERMISSION = {
   "hosts.list.request": "daemon.read",
+  "host-link.issue.request": "access.manage",
+  "host-link.list.request": "access.manage",
+  "host-link.revoke.request": "access.manage",
   "hosts.add.request": "tunnel.manage",
   "hosts.update.request": "tunnel.manage",
   "hosts.remove.request": "tunnel.manage",
@@ -15,7 +18,7 @@ const INBOUND_PERMISSION = {
   "hosts.route.frame.request": null,
   "hosts.route.close.request": null,
   "agent.peer.send.request": "workspace.write",
-  "agent.peer.deliver.request": "workspace.write",
+  "agent.peer.deliver.request": "peer.deliver",
   abort_request: "workspace.write",
   "agent.config.apply.request": ["workspace.write", "hub.execute"],
   "agent.detach.request": "workspace.write",
@@ -230,7 +233,10 @@ const INBOUND_PERMISSION = {
 
 const OUTBOUND_PERMISSION = {
   "agent.peer.send.response": "workspace.write",
-  "agent.peer.deliver.response": "workspace.write",
+  "agent.peer.deliver.response": "peer.deliver",
+  "host-link.issue.response": "access.manage",
+  "host-link.list.response": "access.manage",
+  "host-link.revoke.response": "access.manage",
   "hosts.list.response": "daemon.read",
   "hosts.changed": "daemon.read",
   "hosts.add.response": "tunnel.manage",

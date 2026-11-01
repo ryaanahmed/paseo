@@ -447,8 +447,10 @@ type AgentMcpTransportFactory = () => Promise<unknown>;
 
 export interface SessionOptions {
   connectedHosts?: ConnectedHosts;
+  hostLinkCredentials?: import("./host-link-credentials.js").HostLinkCredentials;
   peerMessagesEnabled?: boolean;
   sourceId?: string;
+  routeOriginServerId?: string | null;
   routed?: boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
   clientId: string;
@@ -682,11 +684,22 @@ interface ClientActivity {
   appVisibilityChangedAt: Date;
 }
 
+function resolveSessionPeerContext(options: SessionOptions): {
+  routeOriginServerId: string | null;
+  hostLinkCredentials: import("./host-link-credentials.js").HostLinkCredentials | null;
+} {
+  return {
+    routeOriginServerId: options.routeOriginServerId ?? null,
+    hostLinkCredentials: options.hostLinkCredentials ?? null,
+  };
+}
+
 export class Session {
   private readonly peerMessages: PeerMessages | null;
-  // The 0.11.2 link authenticates an owner credential but does not bind it to a server ID.
-  // Keep cross-host peer delivery closed until that identity is supplied by admission.
-  private readonly routeOriginServerId: string | null = null;
+  private readonly hostLinkCredentials:
+    | import("./host-link-credentials.js").HostLinkCredentials
+    | null;
+  private readonly routeOriginServerId: string | null;
   private readonly connectedHostSession: ConnectedHostSession | null;
   private routed = false;
   isRouted(): boolean {
@@ -831,6 +844,7 @@ export class Session {
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
 
   constructor(options: SessionOptions) {
+    const peerContext = resolveSessionPeerContext(options);
     const {
       clientId,
       permissions,
@@ -887,6 +901,8 @@ export class Session {
       daemonRuntimeConfig,
       getWebSocketRuntimeMetrics,
     } = options;
+    this.routeOriginServerId = peerContext.routeOriginServerId;
+    this.hostLinkCredentials = peerContext.hostLinkCredentials;
     this.browserToolsBroker = options.browserToolsBroker;
     this.clientId = clientId;
     this.authorization = new SessionAuthorization(permissions);
@@ -2380,13 +2396,79 @@ export class Session {
   }
 
   private dispatchPeerOrHostMessage(msg: SessionInboundMessage): Promise<void> | undefined {
-    return this.dispatchPeerMessage(msg) ?? this.connectedHostSession?.dispatch(msg);
+    return (
+      this.dispatchHostLinkCredentialMessage(msg) ??
+      this.dispatchPeerMessage(msg) ??
+      this.connectedHostSession?.dispatch(msg)
+    );
+  }
+
+  private dispatchHostLinkCredentialMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (
+      msg.type !== "host-link.issue.request" &&
+      msg.type !== "host-link.list.request" &&
+      msg.type !== "host-link.revoke.request"
+    )
+      return;
+    const reply = this.delivery.operation(
+      (message) =>
+        (message.type === "host-link.issue.response" ||
+          message.type === "host-link.list.response" ||
+          message.type === "host-link.revoke.response" ||
+          message.type === "rpc_error") &&
+        message.payload.requestId === msg.requestId,
+      () => {},
+    );
+    return (async () => {
+      try {
+        if (!this.hostLinkCredentials) throw new Error("Host-link credentials are unavailable");
+        if (msg.type === "host-link.issue.request") {
+          const grant = await this.hostLinkCredentials.issue(msg.expectedOriginServerId);
+          reply.emit({
+            type: "host-link.issue.response",
+            payload: { requestId: msg.requestId, grantId: grant.id, token: grant.token },
+          });
+        } else if (msg.type === "host-link.list.request") {
+          const grants = await this.hostLinkCredentials.list();
+          reply.emit({
+            type: "host-link.list.response",
+            payload: { requestId: msg.requestId, grants },
+          });
+        } else {
+          const revoked = await this.hostLinkCredentials.revoke(msg.grantId);
+          reply.emit({
+            type: "host-link.revoke.response",
+            payload: { requestId: msg.requestId, revoked },
+          });
+        }
+      } catch (error) {
+        reply.emit({
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            code: "host_link_error",
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      } finally {
+        await reply.release();
+      }
+    })();
   }
 
   private dispatchPeerMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     if (msg.type !== "agent.peer.send.request" && msg.type !== "agent.peer.deliver.request") {
       return;
     }
+    const reply = this.delivery.operation(
+      (message) =>
+        (message.type === "agent.peer.send.response" ||
+          message.type === "agent.peer.deliver.response" ||
+          message.type === "rpc_error") &&
+        message.payload.requestId === msg.requestId,
+      () => {},
+    );
     return (async () => {
       try {
         if (msg.type === "agent.peer.send.request") {
@@ -2405,9 +2487,9 @@ export class Session {
             sourceId: this.getHostSourceId(),
             originSessionId: this.sessionId,
           });
-          this.emit({
+          reply.emit({
             type: "agent.peer.send.response",
-            payload: { requestId: msg.requestId, ...receipt },
+            payload: { ...receipt, requestId: msg.requestId },
           });
         } else {
           if (!this.peerMessages)
@@ -2416,14 +2498,14 @@ export class Session {
               "Peer messages are unavailable on this daemon",
             );
           const receipt = await this.peerMessages.deliver(msg, this.routeOriginServerId);
-          this.emit({
+          reply.emit({
             type: "agent.peer.deliver.response",
-            payload: { requestId: msg.requestId, ...receipt },
+            payload: { ...receipt, requestId: msg.requestId },
           });
         }
       } catch (error) {
         const failure = error instanceof Error ? error : new Error(String(error));
-        this.emit({
+        reply.emit({
           type: "rpc_error",
           payload: {
             requestId: msg.requestId,
@@ -2432,6 +2514,8 @@ export class Session {
             code: peerErrorCode(failure),
           },
         });
+      } finally {
+        await reply.release();
       }
     })();
   }

@@ -151,6 +151,8 @@ export const DAEMON_PERMISSIONS = [
   "workspace.manage",
   "automation.manage",
   "hub.execute",
+  "host.link",
+  "peer.deliver",
 ] as const;
 export const DaemonPermissionSchema = z.enum(DAEMON_PERMISSIONS);
 export type DaemonPermission = z.infer<typeof DaemonPermissionSchema>;
@@ -1488,6 +1490,21 @@ export const DaemonGetPairingOfferRequestSchema = z.object({
 export const DaemonConfigReloadRequestSchema = z.object({
   type: z.literal("daemon.config.reload.request"),
   requestId: z.string(),
+});
+
+export const HostLinkIssueRequestSchema = z.object({
+  type: z.literal("host-link.issue.request"),
+  requestId: z.string(),
+  expectedOriginServerId: z.string().min(1).max(256),
+});
+export const HostLinkListRequestSchema = z.object({
+  type: z.literal("host-link.list.request"),
+  requestId: z.string(),
+});
+export const HostLinkRevokeRequestSchema = z.object({
+  type: z.literal("host-link.revoke.request"),
+  requestId: z.string(),
+  grantId: z.string(),
 });
 
 export const HubManagementDaemonConnectRequestSchema = z.object({
@@ -3360,6 +3377,9 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DaemonGetStatusRequestSchema,
   DaemonGetPairingOfferRequestSchema,
   DaemonConfigReloadRequestSchema,
+  HostLinkIssueRequestSchema,
+  HostLinkListRequestSchema,
+  HostLinkRevokeRequestSchema,
   HubManagementDaemonConnectRequestSchema,
   HubManagementDaemonGetStatusRequestSchema,
   HubManagementDaemonDisconnectRequestSchema,
@@ -5274,6 +5294,22 @@ export const DaemonConfigReloadResponseSchema = z.object({
     .passthrough(),
 });
 
+export const HostLinkIssueResponseSchema = z.object({
+  type: z.literal("host-link.issue.response"),
+  payload: z.object({ requestId: z.string(), grantId: z.string(), token: z.string() }),
+});
+export const HostLinkListResponseSchema = z.object({
+  type: z.literal("host-link.list.response"),
+  payload: z.object({
+    requestId: z.string(),
+    grants: z.array(z.object({ id: z.string(), expectedOriginServerId: z.string() })),
+  }),
+});
+export const HostLinkRevokeResponseSchema = z.object({
+  type: z.literal("host-link.revoke.response"),
+  payload: z.object({ requestId: z.string(), revoked: z.boolean() }),
+});
+
 export const DiagnosticsResponseSchema = z.object({
   type: z.literal("diagnostics.response"),
   payload: z
@@ -7154,6 +7190,9 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   DaemonGetStatusResponseSchema,
   DaemonGetPairingOfferResponseSchema,
   DaemonConfigReloadResponseSchema,
+  HostLinkIssueResponseSchema,
+  HostLinkListResponseSchema,
+  HostLinkRevokeResponseSchema,
   HubManagementDaemonConnectResponseSchema,
   HubManagementDaemonGetStatusResponseSchema,
   HubManagementDaemonDisconnectResponseSchema,
@@ -7755,6 +7794,7 @@ export const WSHelloMessageSchema = z.object({
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("password"), password: z.string() }),
       z.object({ kind: z.literal("localCredential"), token: z.string() }),
+      z.object({ kind: z.literal("hostLink"), token: z.string() }),
     ])
     .optional(),
   appVersion: z.string().optional(),

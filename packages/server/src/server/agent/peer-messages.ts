@@ -65,8 +65,13 @@ export class PeerMessages {
       attachments: msg.attachments,
     };
     if (msg.serverId === this.serverId) return this.deliver(delivery, this.serverId);
-    return createToolHosts(this.connectedHosts, context).use(msg.serverId, (client) =>
-      client.deliverPeerMessage(delivery),
+    return createToolHosts(this.connectedHosts, { ...context, permissions: ["peer.deliver"] }).use(
+      msg.serverId,
+      async (client) => {
+        const { requestId: _destinationRequestId, ...receipt } =
+          await client.deliverPeerMessage(delivery);
+        return receipt;
+      },
     );
   }
 

@@ -1206,6 +1206,7 @@ test("channel output accounts for escaped text, awaits physical drain, and prese
   const endpoint = new DaemonLinkEndpoint({
     identity: "authenticated",
     permissions: () => ["daemon.read"],
+    peerOriginServerId: () => null,
     routed: () => false,
     bufferedAmount: () => physical.bufferedAmount,
     delivery,
@@ -1409,6 +1410,7 @@ test("cancelling a logical scope during admission settles it and releases its ow
   const endpoint = new DaemonLinkEndpoint({
     identity: "physical",
     permissions: () => ["daemon.read"],
+    peerOriginServerId: () => null,
     routed: () => false,
     bufferedAmount: () => 0,
     delivery,
@@ -1441,23 +1443,14 @@ test(
   { timeout: 20000 },
   async () => {
     const parentPrompts: string[] = [];
-    const selfPrompts: string[] = [];
-    const remotePrompts: string[] = [];
     const a = await daemon({
       agentClients: createTestAgentClients({
         onStartTurn: (prompt, config) => {
           if (config.title === "Fleet parent") parentPrompts.push(JSON.stringify(prompt));
-          if (config.title === "Self child") selfPrompts.push(JSON.stringify(prompt));
         },
       }),
     });
-    const b = await daemon({
-      agentClients: createTestAgentClients({
-        onStartTurn: (prompt, config) => {
-          if (config.title === "B child") remotePrompts.push(JSON.stringify(prompt));
-        },
-      }),
-    });
+    const b = await daemon();
     const { paseo, client: aClient } = await api(a);
     await paseo.hosts.add({ connection: `127.0.0.1:${b.port}`, label: "Fleet B" });
     const directory = await online(paseo);
@@ -1541,24 +1534,19 @@ test(
       serverId: directory.self.serverId,
       snapshot: { title: "Unrelated equal ID on A" },
     });
-    const beforeFollowup = parentPrompts.filter((prompt) =>
-      prompt.includes(`Agent ${remote.agentId}`),
-    ).length;
-    expect(beforeFollowup).toBe(1);
     expect(
-      await call("send_agent_prompt", {
+      parentPrompts.filter((prompt) => prompt.includes(`Agent ${remote.agentId}`)),
+    ).toHaveLength(1);
+    const standaloneSend = await mcp.callTool({
+      name: "send_agent_prompt",
+      arguments: {
         serverId,
         agentId: remote.agentId,
         prompt: "REMOTE_FOLLOWUP_MARKER",
-        sessionMode: "full-access",
-      }),
-    ).toMatchObject({ success: true, serverId, guidance: expect.stringContaining("notified") });
-    await expect
-      .poll(() => remotePrompts.join("\n"), { timeout: 10000 })
-      .toContain("REMOTE_FOLLOWUP_MARKER");
-    expect(JSON.parse(remotePrompts.at(-1)!)).toContain(
-      `source-agent-server-id="${directory.self.serverId}"`,
-    );
+      },
+    });
+    expect(standaloneSend.isError).toBe(true);
+    expect(JSON.stringify(standaloneSend)).toContain("agent-bound runtime");
     expect(await call("list_agents", { serverId })).toMatchObject({
       serverId,
       agents: expect.arrayContaining([
@@ -1575,14 +1563,9 @@ test(
         }),
       ]),
     });
-    await expect
-      .poll(
-        () => parentPrompts.filter((prompt) => prompt.includes(`Agent ${remote.agentId}`)).length,
-      )
-      .toBe(2);
     expect(
-      parentPrompts.findLast((prompt) => prompt.includes(`Agent ${remote.agentId}`)),
-    ).toContain(`Server: ${serverId}`);
+      parentPrompts.filter((prompt) => prompt.includes(`Agent ${remote.agentId}`)),
+    ).toHaveLength(1);
     expect((await aClient.fetchAgent(String(remote.agentId)))?.agent.lastUserMessageAt).toBeNull();
     expect(JSON.stringify(await aClient.fetchAgentTimeline(String(remote.agentId)))).not.toContain(
       "REMOTE_FOLLOWUP_MARKER",
@@ -1593,34 +1576,12 @@ test(
         serverId: directory.self.serverId,
         snapshot: { title: "Self child" },
       });
-      const previous = parentPrompts.filter((prompt) =>
-        prompt.includes(`Agent ${self.agentId}`),
-      ).length;
-      const selfTurnCount = selfPrompts.length;
-      expect(
-        await call("send_agent_prompt", {
-          ...selector,
-          agentId: self.agentId,
-          prompt: "SELF_FOLLOWUP_MARKER",
-        }),
-      ).toMatchObject({
-        success: true,
-        serverId: directory.self.serverId,
-        disposition: "turn_started",
-      });
-      await expect.poll(() => selfPrompts.length).toBe(selfTurnCount + 1);
-      expect(selfPrompts.at(-1)).toContain("SELF_FOLLOWUP_MARKER");
       expect(await call("list_agents", selector)).toMatchObject({
         serverId: directory.self.serverId,
         agents: expect.arrayContaining([
           expect.objectContaining({ id: self.agentId, title: "Self child" }),
         ]),
       });
-      await expect
-        .poll(
-          () => parentPrompts.filter((prompt) => prompt.includes(`Agent ${self.agentId}`)).length,
-        )
-        .toBe(previous + 1);
     }
   },
 );
