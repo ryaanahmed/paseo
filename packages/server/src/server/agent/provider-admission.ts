@@ -1,14 +1,72 @@
 import { providerAdmissionOwner } from "./provider-admission-owner.js";
-import { execFile, type ChildProcess } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFile, type ChildProcess, type ExecFileException } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { setTimeout as sleepFor } from "node:timers/promises";
 import { z } from "zod";
 import { spawnProcess, execCommand, type SpawnProcessOptions } from "../../utils/spawn.js";
 
+export const PROVIDER_ADMISSION_RETRY_INTERVAL_MS = 5_000;
+export const PROVIDER_ADMISSION_WAIT_TIMEOUT_MS = 15 * 60_000;
+
+// held: a capacity hold seen by a caller that cannot wait. refused: a classified
+// helper error. uncertain: no trustworthy reply. unavailable: daemon-side gate
+// configuration or owner is missing. timeout/canceled end a retained wait.
+export type ProviderAdmissionFailureKind =
+  | "held"
+  | "refused"
+  | "uncertain"
+  | "unavailable"
+  | "timeout"
+  | "canceled";
+
+export interface ProviderAdmissionFailure {
+  kind: ProviderAdmissionFailureKind;
+  reasonCode?: string;
+  waitedMs?: number;
+}
+
+function describeAdmissionFailure(reason: string, failure: ProviderAdmissionFailure): string {
+  const code = failure.reasonCode ? ` (${failure.reasonCode})` : "";
+  switch (failure.kind) {
+    case "held":
+      return `Provider launch is held by host admission${code}: ${reason}`;
+    case "refused":
+      return `Host admission refused the provider launch${code}: ${reason}`;
+    case "uncertain":
+      return `Provider launch admission is uncertain: ${reason}`;
+    case "unavailable":
+      return `Provider launch admission is unavailable: ${reason}`;
+    case "timeout":
+      return `Provider launch gave up after waiting ${formatWait(failure.waitedMs ?? 0)} for host admission${code}: ${reason}. The request was withdrawn; retry explicitly when capacity is available.`;
+    case "canceled":
+      return `Provider launch admission wait was canceled: ${reason}. The request was withdrawn.`;
+  }
+}
+
+export function formatWait(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`;
+}
+
 export class ProviderAdmissionBlocked extends Error {
-  constructor(readonly reason: string) {
-    super(`Provider launch is waiting for host admission: ${reason}`);
+  readonly kind: ProviderAdmissionFailureKind;
+  readonly reasonCode: string | null;
+  readonly waitedMs: number | null;
+
+  constructor(
+    readonly reason: string,
+    failure: ProviderAdmissionFailure = { kind: "unavailable" },
+  ) {
+    super(describeAdmissionFailure(reason, failure));
     this.name = "ProviderAdmissionBlocked";
+    this.kind = failure.kind;
+    this.reasonCode = failure.reasonCode ?? null;
+    this.waitedMs = failure.waitedMs ?? null;
   }
 }
 
@@ -19,17 +77,119 @@ export interface ProviderAdmissionConfig {
 
 export interface ProviderAdmissionPorts {
   reserve(config: ProviderAdmissionConfig, runtimeId: string): Promise<string>;
-  cancel(config: ProviderAdmissionConfig, runtimeId: string): Promise<void>;
+  permit(config: ProviderAdmissionConfig, intentId: string): Promise<string>;
+  // Withdraws a queued, unstarted, or unused request; the helper tombstones its ID.
+  cancel(config: ProviderAdmissionConfig, requestId: string): Promise<void>;
   spawn(command: string, args: string[], options?: SpawnProcessOptions): ChildProcess;
   newRuntimeId(): string;
+  newWorkerIntentId(): string;
 }
 
-const reservationSchema = z.object({
-  status: z.enum(["acquired", "blocked"]),
-  id: z.string(),
-  bytes: z.number().int().positive().optional(),
-  reason: z.string().optional(),
-});
+// Typed helper reply shared by reserve and permit-worker. Decisions use only
+// status and retryable; reason is display text and is never parsed.
+const HELD_REASON_CODES = [
+  "MEMORY_CAPACITY",
+  "ADMISSION_FIFO",
+  "BL_PRIORITY",
+  "BL_EMERGENCY",
+  "TELEMETRY_MISSING",
+  "TELEMETRY_STALE",
+  "RECLAIM_PENDING",
+  "ADMISSION_BUSY",
+] as const;
+const REFUSED_REASON_CODES = [
+  "INVALID_REQUEST",
+  "IDENTITY_CONFLICT",
+  "RUNTIME_CLOSED",
+  "CONFIGURATION_DENIED",
+  "CUSTODY_UNCERTAIN",
+  "STATE_UNAVAILABLE",
+] as const;
+const admissionDecisionSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("acquired"),
+    id: z.string(),
+    reasonCode: z.literal("GRANTED"),
+    retryable: z.literal(false),
+    reason: z.string(),
+    bytes: z.number().int().positive().optional(),
+  }),
+  z.object({
+    status: z.literal("blocked"),
+    id: z.string(),
+    reasonCode: z.enum(HELD_REASON_CODES),
+    retryable: z.literal(true),
+    reason: z.string(),
+  }),
+  z.object({
+    status: z.literal("error"),
+    id: z.string(),
+    reasonCode: z.enum(REFUSED_REASON_CODES),
+    retryable: z.literal(false),
+    reason: z.string(),
+  }),
+]);
+type AdmissionDecision = z.infer<typeof admissionDecisionSchema>;
+type AdmissionGrant = Extract<AdmissionDecision, { status: "acquired" }>;
+
+export interface ProviderAdmissionWaitPolicy {
+  retryIntervalMs: number;
+  timeoutMs: number;
+  now(): number;
+  // Rejects when the signal aborts.
+  sleep(ms: number, signal: AbortSignal): Promise<void>;
+}
+
+export const defaultProviderAdmissionWaitPolicy: ProviderAdmissionWaitPolicy = {
+  retryIntervalMs: PROVIDER_ADMISSION_RETRY_INTERVAL_MS,
+  timeoutMs: PROVIDER_ADMISSION_WAIT_TIMEOUT_MS,
+  // Monotonic, so a wall-clock step cannot extend or cut short the bound.
+  now: () => performance.now(),
+  sleep: async (ms, signal) => {
+    await sleepFor(ms, undefined, { signal });
+  },
+};
+
+export interface ProviderAdmissionHold {
+  requestId: string;
+  reasonCode: string;
+  reason: string;
+  waitedMs: number;
+}
+
+export interface ProviderAdmissionWait {
+  signal: AbortSignal;
+  policy: ProviderAdmissionWaitPolicy;
+  onHeld(hold: ProviderAdmissionHold): void;
+  onAdmitted(hold: ProviderAdmissionHold): void;
+}
+
+interface ProviderAdmissionWaitScope {
+  wait: ProviderAdmissionWait | null;
+}
+
+// Launch sites sit deep inside provider adapters, so the owning agent's wait
+// travels with the async call chain instead of through every adapter signature.
+// The scope is closed when its operation settles: a child-process event that
+// later relaunches a runtime from inside this chain does not inherit a stale
+// wait and fails fast like any other caller without one.
+const admissionWaitScopes = new AsyncLocalStorage<ProviderAdmissionWaitScope>();
+
+export async function withProviderAdmissionWait<T>(
+  wait: ProviderAdmissionWait,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const scope: ProviderAdmissionWaitScope = { wait };
+  try {
+    return await admissionWaitScopes.run(scope, operation);
+  } finally {
+    scope.wait = null;
+  }
+}
+
+function currentAdmissionWait(): ProviderAdmissionWait | null {
+  return admissionWaitScopes.getStore()?.wait ?? null;
+}
 
 // This is daemon configuration, never provider-supplied environment. Missing
 // configuration in required mode is an admission failure, not an optional hook.
@@ -47,27 +207,47 @@ export function providerAdmissionConfig(
   return { helper, bytes };
 }
 
-function reserve(config: ProviderAdmissionConfig, runtimeId: string): Promise<string> {
+function runHelperDecision(config: ProviderAdmissionConfig, args: string[]): Promise<string> {
   if (!providerAdmissionOwner.isReady())
     return Promise.reject(new ProviderAdmissionBlocked("required admission owner is unavailable"));
   return new Promise((resolve, reject) => {
     execFile(
       config.helper,
-      ["memory", "reserve", "--id", runtimeId, "--bytes", String(config.bytes)],
+      args,
       { timeout: 5_000, maxBuffer: 64 * 1024, encoding: "utf8" },
       (error, stdout) => {
-        if (error) reject(error);
+        // Exit 2 carries a classified refusal on stdout. Any other failure is uncertain.
+        if (error && !isClassifiedRefusalExit(error)) reject(error);
         else resolve(stdout);
       },
     );
   });
 }
 
-function cancel(config: ProviderAdmissionConfig, runtimeId: string): Promise<void> {
+function isClassifiedRefusalExit(error: ExecFileException): boolean {
+  return error.code === 2 && !error.killed && !error.signal;
+}
+
+function reserve(config: ProviderAdmissionConfig, runtimeId: string): Promise<string> {
+  return runHelperDecision(config, [
+    "memory",
+    "reserve",
+    "--id",
+    runtimeId,
+    "--bytes",
+    String(config.bytes),
+  ]);
+}
+
+function permit(config: ProviderAdmissionConfig, intentId: string): Promise<string> {
+  return runHelperDecision(config, ["memory", "permit-worker", "--id", intentId]);
+}
+
+function cancel(config: ProviderAdmissionConfig, requestId: string): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(
       config.helper,
-      ["memory", "release", "--id", runtimeId],
+      ["memory", "release", "--id", requestId],
       { timeout: 5_000, maxBuffer: 64 * 1024, encoding: "utf8" },
       (commandError, stdout) => {
         if (commandError) {
@@ -76,7 +256,7 @@ function cancel(config: ProviderAdmissionConfig, runtimeId: string): Promise<voi
         }
         try {
           const response = z
-            .object({ id: z.literal(runtimeId), status: z.literal("released") })
+            .object({ id: z.literal(requestId), status: z.literal("released") })
             .parse(JSON.parse(stdout));
           if (response.status === "released") resolve();
         } catch (error) {
@@ -89,9 +269,11 @@ function cancel(config: ProviderAdmissionConfig, runtimeId: string): Promise<voi
 
 const productionPorts: ProviderAdmissionPorts = {
   reserve,
+  permit,
   cancel,
   spawn: spawnProcess,
   newRuntimeId: () => `paseo-runtime-${randomUUID()}`,
+  newWorkerIntentId: () => `paseo-worker-${randomUUID()}`,
 };
 
 interface RuntimeCustody {
@@ -146,32 +328,168 @@ export class ProviderLaunch {
   }
 }
 
+interface AdmissionRequest {
+  config: ProviderAdmissionConfig;
+  ports: ProviderAdmissionPorts;
+  requestId: string;
+  ask(): Promise<string>;
+  validateGrant(grant: AdmissionGrant): void;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// Withdrawal tombstones the request, so a reply that lands later cannot authorize
+// a launch. A failed withdrawal leaves the helper's view unknown.
+async function withdrawAdmission(request: AdmissionRequest, reason: string): Promise<void> {
+  try {
+    await request.ports.cancel(request.config, request.requestId);
+  } catch {
+    throw new ProviderAdmissionBlocked(
+      `${reason}; no-start cancellation requires reconciliation (${request.requestId})`,
+      { kind: "uncertain" },
+    );
+  }
+}
+
+// held: an earlier poll of this exact request was authoritatively held, so the
+// helper has it queued even when the current poll never reached the helper.
+async function askForAdmission(
+  request: AdmissionRequest,
+  held: boolean,
+): Promise<AdmissionDecision> {
+  try {
+    const decision = admissionDecisionSchema.parse(JSON.parse(await request.ask()));
+    if (decision.id !== request.requestId) throw new Error("reservation identity mismatch");
+    if (decision.status === "acquired") request.validateGrant(decision);
+    return decision;
+  } catch (error) {
+    if (error instanceof ProviderAdmissionBlocked) {
+      // An unready owner on the first poll never reached the helper. After a hold,
+      // the queued request must still be withdrawn.
+      if (held) await withdrawAdmission(request, error.reason);
+      throw error;
+    }
+    // No launch ticket has escaped. The helper's cancellation tombstone fences
+    // even a reply that arrives after its timeout; failure retains uncertainty.
+    const reason = errorText(error);
+    await withdrawAdmission(request, reason);
+    throw new ProviderAdmissionBlocked(reason, { kind: "uncertain" });
+  }
+}
+
+function cancellationReason(wait: ProviderAdmissionWait): string {
+  return String(wait.signal.reason ?? "canceled");
+}
+
+interface HeldPoll {
+  request: AdmissionRequest;
+  wait: ProviderAdmissionWait;
+  decision: Extract<AdmissionDecision, { status: "blocked" }>;
+  lastHold: ProviderAdmissionHold | null;
+  startedAt: number;
+}
+
+// Reports the hold, then ends the wait on cancellation or timeout, or sleeps
+// until the next poll. Every exit that abandons the request withdraws it first.
+async function holdUntilNextPoll(poll: HeldPoll): Promise<ProviderAdmissionHold> {
+  const { request, wait, decision, lastHold, startedAt } = poll;
+  const waitedMs = wait.policy.now() - startedAt;
+  const hold: ProviderAdmissionHold = {
+    requestId: request.requestId,
+    reasonCode: decision.reasonCode,
+    reason: decision.reason,
+    waitedMs,
+  };
+  if (lastHold?.reasonCode !== hold.reasonCode) wait.onHeld(hold);
+
+  if (wait.signal.aborted) {
+    await withdrawAdmission(request, cancellationReason(wait));
+    throw new ProviderAdmissionBlocked(cancellationReason(wait), { kind: "canceled", waitedMs });
+  }
+  if (waitedMs >= wait.policy.timeoutMs) {
+    await withdrawAdmission(request, decision.reason);
+    throw new ProviderAdmissionBlocked(decision.reason, {
+      kind: "timeout",
+      reasonCode: decision.reasonCode,
+      waitedMs,
+    });
+  }
+
+  try {
+    await wait.policy.sleep(
+      Math.min(wait.policy.retryIntervalMs, wait.policy.timeoutMs - waitedMs),
+      wait.signal,
+    );
+  } catch {
+    await withdrawAdmission(request, cancellationReason(wait));
+    throw new ProviderAdmissionBlocked(cancellationReason(wait), {
+      kind: "canceled",
+      waitedMs: wait.policy.now() - startedAt,
+    });
+  }
+  return hold;
+}
+
+// One request identity is polled until it is granted, refused, withdrawn, or the
+// caller's wait ends. Polling the same ID keeps its place in the helper's FIFO.
+// A caller outside a wait scope gets a single attempt and never blocks.
+async function admitRequest(request: AdmissionRequest): Promise<void> {
+  const wait = currentAdmissionWait();
+  const startedAt = wait?.policy.now() ?? 0;
+  let lastHold: ProviderAdmissionHold | null = null;
+  for (;;) {
+    const decision = await askForAdmission(request, lastHold !== null);
+
+    if (decision.status === "error") {
+      // A first-poll refusal leaves nothing queued and may name an ID this daemon
+      // does not own. A refusal after a hold settles the request this daemon queued.
+      if (lastHold) await withdrawAdmission(request, decision.reason);
+      throw new ProviderAdmissionBlocked(decision.reason, {
+        kind: "refused",
+        reasonCode: decision.reasonCode,
+      });
+    }
+
+    if (decision.status === "acquired") {
+      // A grant that lands after cancellation is returned unused.
+      if (wait?.signal.aborted) {
+        await withdrawAdmission(request, cancellationReason(wait));
+        throw new ProviderAdmissionBlocked(cancellationReason(wait), { kind: "canceled" });
+      }
+      if (wait && lastHold) {
+        wait.onAdmitted({ ...lastHold, waitedMs: wait.policy.now() - startedAt });
+      }
+      return;
+    }
+
+    if (!wait) {
+      await withdrawAdmission(request, decision.reason);
+      throw new ProviderAdmissionBlocked(decision.reason, {
+        kind: "held",
+        reasonCode: decision.reasonCode,
+      });
+    }
+    lastHold = await holdUntilNextPoll({ request, wait, decision, lastHold, startedAt });
+  }
+}
+
 export async function prepareProviderLaunch(
   config = providerAdmissionConfig(),
   ports: ProviderAdmissionPorts = productionPorts,
 ): Promise<ProviderLaunch> {
   if (!config) return new ProviderLaunch(null, null, ports);
   const runtimeId = ports.newRuntimeId();
-  try {
-    const result = reservationSchema.parse(JSON.parse(await ports.reserve(config, runtimeId)));
-    if (result.id !== runtimeId) throw new Error("reservation identity mismatch");
-    if (result.status === "blocked")
-      throw new ProviderAdmissionBlocked(result.reason ?? "capacity");
-    if (result.bytes !== config.bytes) throw new Error("reservation allowance mismatch");
-  } catch (error) {
-    if (error instanceof ProviderAdmissionBlocked) throw error;
-    // No launch ticket has escaped. The helper's cancellation tombstone fences
-    // even a reserve that arrives after its timeout; failure retains uncertainty.
-    const reason = error instanceof Error ? error.message : String(error);
-    try {
-      await ports.cancel(config, runtimeId);
-    } catch {
-      throw new ProviderAdmissionBlocked(
-        `${reason}; no-start cancellation requires reconciliation (${runtimeId})`,
-      );
-    }
-    throw new ProviderAdmissionBlocked(reason);
-  }
+  await admitRequest({
+    config,
+    ports,
+    requestId: runtimeId,
+    ask: () => ports.reserve(config, runtimeId),
+    validateGrant: (grant) => {
+      if (grant.bytes !== config.bytes) throw new Error("reservation allowance mismatch");
+    },
+  });
   return new ProviderLaunch(config, runtimeId, ports);
 }
 
@@ -220,30 +538,20 @@ export function getProviderRuntimeId(child: ChildProcess | null): string | null 
   return runtimeCustody.get(child)?.runtimeId ?? null;
 }
 
-export async function permitNewProviderWorker(id: string): Promise<void> {
-  const config = providerAdmissionConfig();
+// A fresh worker intent per logical creation attempt keeps a canceled intent from
+// poisoning the agent ID. The permit gates creation only; it charges no memory.
+export async function permitNewProviderWorker(
+  config = providerAdmissionConfig(),
+  ports: ProviderAdmissionPorts = productionPorts,
+): Promise<void> {
   if (!config) return;
-  if (!providerAdmissionOwner.isReady())
-    throw new ProviderAdmissionBlocked("required admission owner is unavailable");
-  await new Promise<void>((resolve, reject) => {
-    execFile(
-      config.helper,
-      ["memory", "permit-worker", "--id", id],
-      { timeout: 5_000, maxBuffer: 64 * 1024, encoding: "utf8" },
-      (commandError, stdout) => {
-        try {
-          if (commandError) throw commandError;
-          const response = reservationSchema.parse(JSON.parse(stdout));
-          if (response.id !== id || response.status !== "acquired")
-            throw new Error(response.reason ?? "worker permit unavailable");
-          resolve();
-        } catch (error) {
-          reject(
-            new ProviderAdmissionBlocked(error instanceof Error ? error.message : String(error)),
-          );
-        }
-      },
-    );
+  const intentId = ports.newWorkerIntentId();
+  await admitRequest({
+    config,
+    ports,
+    requestId: intentId,
+    ask: () => ports.permit(config, intentId),
+    validateGrant: () => undefined,
   });
 }
 

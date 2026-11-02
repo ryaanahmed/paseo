@@ -158,9 +158,32 @@ settles. Agent IDs and turn completion do not identify physical runtime lifetime
 siblings join the parent's admitted scope; internal provider children inherit it.
 
 A new logical worker also needs an admission permit, including a new session on an existing
-OpenCode server. Existing warm turns reuse their physical runtime. Native queued messages
-remain durably pending while cold-runtime admission is blocked; preparation cannot submit a
-prompt. New providers must cover their utility, discovery, import, history and archive launches,
+OpenCode server. Each creation attempt asks under a fresh `paseo-worker-<uuid>` intent, never
+the agent ID. Existing warm turns reuse their physical runtime.
+
+### Admission waits
+
+The helper answers `memory reserve` and `memory permit-worker` with
+`{status, id, reasonCode, retryable, reason}`. Decisions use only `status` and `retryable`;
+`reasonCode` must come from the agreed sets in `provider-admission.ts` and `reason` is display
+text. `blocked` means held for capacity and is retried. `error` (exit 2) is a definitive
+refusal. Anything else, including an unknown code or a mismatched `retryable`, is uncertain:
+the daemon withdraws the request with `memory release` and fails without retrying.
+
+A held launch keeps one request ID and polls it every 5 s, so the request keeps its place in
+the helper's FIFO. The daemon withdraws the request when the wait is canceled or hits its 15
+minute bound, and returns a grant that lands after cancellation. Only agent launches wait:
+cold create, resume, reload, a turn that starts a lazy runtime, and native queued-message
+preparation. Utility, catalog, version and import launches outside those paths make one
+attempt and fail fast, so a held host cannot hang an API call.
+
+Close, archive, Stop and daemon shutdown abort an agent's wait before they take its lifecycle
+lane. A resident agent shows the hold, the recovery and the failure as timeline notifications;
+an agent that was not yet resident receives them when it registers. Queued-message
+preparation runs beside the queue. A definitive failure, timeout or cancellation leaves the
+message `blocked` with a `provider_admission_*` error code, and later messages to that agent
+wait behind it. Resubmitting the same message ID is the explicit retry; nothing is replayed
+automatically, and an archived recipient is never revived. New providers must cover their utility, discovery, import, history and archive launches,
 not only session creation. Plugin providers currently lack this custody integration and are
 refused in required mode. Client materialization fails locally and a failed
 built-in plugin registration leaves the previous valid provider registry in

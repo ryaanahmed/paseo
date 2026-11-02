@@ -271,24 +271,53 @@ test("runtime retirement permits unsubmitted native packets but refuses uncertai
 });
 
 test("host admission keeps unsent messages durable through restart and resumes once", async () => {
-  ports.prepare = async () => "admission_blocked";
+  ports.prepare = async () => ({ status: "waiting" });
   await enqueue("host-held");
   await queue.reconcile();
   expect(dispatched).toEqual([]);
   expect(executions.size).toBe(0);
-  expect(await queue.get("recipient", "host-held")).toMatchObject({
-    state: "pending",
-    errorCode: "provider_admission_blocked",
-  });
+  expect(await queue.get("recipient", "host-held")).toMatchObject({ state: "pending" });
   queue.stop();
   await queue.flush();
   queue = new AgentMessageQueue(directory, ports);
   await queue.reconcile();
   expect(dispatched).toEqual([]);
-  ports.prepare = async () => "ready";
+  ports.prepare = async () => ({ status: "ready" });
   await queue.reconcile();
   await queue.reconcile();
   expect(dispatched).toEqual(["host-held"]);
+});
+
+test("a definitive admission failure retains the message until an explicit same-ID retry", async () => {
+  ports.prepare = async () => ({ status: "failed", errorCode: "provider_admission_timeout" });
+  await enqueue("timed-out");
+  await enqueue("behind");
+  await queue.reconcile();
+  await queue.reconcile();
+  expect(dispatched).toEqual([]);
+  expect(await queue.get("recipient", "timed-out")).toMatchObject({
+    state: "blocked",
+    errorCode: "provider_admission_timeout",
+  });
+  // FIFO order holds: later messages wait behind the retained one.
+  expect((await queue.get("recipient", "behind"))?.state).toBe("pending");
+
+  ports.prepare = async () => ({ status: "ready" });
+  await queue.reconcile();
+  expect(dispatched).toEqual([]);
+  await expect(enqueue("timed-out", "changed")).rejects.toThrow("agent_message_conflict");
+  await enqueue("timed-out");
+  await queue.reconcile();
+  expect(dispatched).toEqual(["timed-out"]);
+});
+
+test("an explicit retry never revives a message for an archived recipient", async () => {
+  ports.prepare = async () => ({ status: "failed", errorCode: "provider_admission_canceled" });
+  await enqueue("canceled");
+  await queue.reconcile();
+  state = "unavailable";
+  await expect(enqueue("canceled")).rejects.toThrow("agent_archived");
+  expect((await queue.get("recipient", "canceled"))?.state).toBe("blocked");
 });
 
 test("interrupted runtime preparation cannot mark an unsent prompt uncertain", async () => {

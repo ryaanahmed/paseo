@@ -30,12 +30,20 @@ export type QueuedAgentMessage = Omit<z.infer<typeof recordSchema>, "prompt" | "
   options: AgentRunOptions;
 };
 
+// waiting: runtime preparation continues in the background and reconciles when done.
+// failed: the provider definitively did not start; the record is retained until an
+// explicit same-ID retry.
+export type QueuedMessagePreparation =
+  | { status: "ready" }
+  | { status: "waiting" }
+  | { status: "failed"; errorCode: string };
+
 export interface AgentMessageQueuePorts {
   onState?(record: QueuedAgentMessage): void;
   recipient(agentId: string): Promise<"idle" | "busy" | "unavailable">;
   execution(agentId: string, clientMessageId: string): Promise<AgentExecution | null>;
   // Preparation cannot submit a prompt. Its durable record remains pending even on restart.
-  prepare?(record: QueuedAgentMessage): Promise<"ready" | "admission_blocked">;
+  prepare?(record: QueuedAgentMessage): Promise<QueuedMessagePreparation>;
   // Admission must synchronously reserve the recipient after its last busy/archive check.
   dispatch(
     record: QueuedAgentMessage,
@@ -101,6 +109,14 @@ export class AgentMessageQueue {
           }) !== canonicalJSON(content)
         ) {
           throw new Error("agent_message_conflict");
+        }
+        // Resubmitting the same message is the explicit retry for an admission
+        // that definitively never started a provider.
+        if (existing.state === "blocked" && existing.errorCode?.startsWith("provider_admission_")) {
+          if ((await this.ports.recipient(input.agentId)) === "unavailable")
+            throw new Error("agent_archived");
+          if (await this.ports.execution(input.agentId, existing.clientMessageId)) return;
+          await this.save({ ...existing, state: "pending", errorCode: undefined });
         }
         return;
       }
@@ -192,9 +208,13 @@ export class AgentMessageQueue {
         );
         return;
       }
-      if (this.ports.prepare && (await this.ports.prepare(record)) === "admission_blocked") {
+      const preparation = this.ports.prepare
+        ? await this.ports.prepare(record)
+        : ({ status: "ready" } as const);
+      if (preparation.status === "waiting") return;
+      if (preparation.status === "failed") {
         await this.exclusive(() =>
-          this.save({ ...record, state: "pending", errorCode: "provider_admission_blocked" }),
+          this.save({ ...record, state: "blocked", errorCode: preparation.errorCode }),
         );
         return;
       }
