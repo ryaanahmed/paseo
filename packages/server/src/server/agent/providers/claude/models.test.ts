@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
@@ -935,6 +936,48 @@ describe("Claude model discovery process", () => {
     expect(models).toEqual(advertised);
     expect(closed).toBe(true);
     await expect(promptEnded).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("waits for model discovery settlement without force killing its custody owner", async () => {
+    const child = new ChildProcess();
+    const events: string[] = [];
+    let finishSettlement!: () => void;
+    const settlement = new Promise<"terminated">((resolve) => {
+      finishSettlement = () => resolve("terminated");
+    });
+    const terminateProcess = vi.fn(() => {
+      events.push("settlement");
+      return settlement;
+    });
+
+    const discovery = discoverClaudeModels(
+      { resolveBinary: async () => "/claude", env: {}, terminateProcess },
+      (_input, context) => {
+        context.onChildProcess?.(child);
+        return {
+          supportedModels: async () => [],
+          close: () => events.push("close"),
+        };
+      },
+    );
+    let resolved = false;
+    const resolution = discovery.then(() => {
+      resolved = true;
+      return true;
+    });
+    await vi.waitFor(() => expect(terminateProcess).toHaveBeenCalledOnce());
+
+    expect(events).toEqual(["close", "settlement"]);
+    expect(terminateProcess).toHaveBeenCalledWith(child, {
+      gracefulTimeoutMs: 10_000,
+      forceSignal: "SIGTERM",
+      forceTimeoutMs: 1_000,
+    });
+    expect(resolved).toBe(false);
+
+    finishSettlement();
+    await expect(discovery).resolves.toEqual([]);
+    await expect(resolution).resolves.toBe(true);
   });
 
   it("times out and closes an unresponsive discovery process", async () => {

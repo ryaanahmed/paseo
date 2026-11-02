@@ -3,7 +3,7 @@ import os from "node:os";
 import type { ModelInfo, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { raceProviderRefreshAbort } from "../../provider-refresh-deadline.js";
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
-import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
+import { terminateWithTreeKill, type ProcessTerminator } from "../../../../utils/tree-kill.js";
 import { claudeQuery, type ClaudeQueryInput, type ClaudeQueryContext } from "./query.js";
 
 interface ClaudeModelDiscoveryOptions {
@@ -11,6 +11,7 @@ interface ClaudeModelDiscoveryOptions {
   runtimeSettings?: ProviderRuntimeSettings;
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  terminateProcess?: ProcessTerminator;
 }
 
 type OpenDiscoveryQuery = (
@@ -82,7 +83,14 @@ export async function discoverClaudeModels(
       query?.close();
     } finally {
       if (child) {
-        await terminateWithTreeKill(child, { gracefulTimeoutMs: 200, forceTimeoutMs: 200 });
+        // The admitted outer helper must survive long enough to close its
+        // systemd scope and release the physical reservation. Never SIGKILL
+        // that settlement owner just because a model probe has ended.
+        await (options.terminateProcess ?? terminateWithTreeKill)(child, {
+          gracefulTimeoutMs: 10_000,
+          forceSignal: "SIGTERM",
+          forceTimeoutMs: 1_000,
+        });
       }
     }
   }
