@@ -18,8 +18,10 @@ import type {
 import { AgentStorage } from "./agent-storage.js";
 import { providerAdmissionOwner } from "./provider-admission-owner.js";
 import {
+  execProviderCommand,
   prepareProviderLaunch,
   ProviderAdmissionBlocked,
+  withProviderAdmissionWait,
   type ProviderAdmissionWaitPolicy,
   type ProviderLaunch,
 } from "./provider-admission.js";
@@ -437,4 +439,27 @@ test("an uncertain helper reply fails without retrying as capacity", async () =>
   expect(calls.filter((call) => call.startsWith("reserve "))).toHaveLength(1);
   expect(calls.at(-1)).toMatch(/^release paseo-runtime-/);
   expect(f.client.launches).toHaveLength(0);
+});
+
+test("a utility probe reached from inside a launch wait still fails fast", async () => {
+  const clock = admissionClock();
+  const controller = new AbortController();
+  const holds: string[] = [];
+  script("reserve", ["held:MEMORY_CAPACITY", "granted"]);
+  // A provider's cached version probe can first start inside an agent's launch.
+  const failure = await withProviderAdmissionWait(
+    {
+      signal: controller.signal,
+      policy: clock.policy,
+      onHeld: (hold) => holds.push(hold.reasonCode),
+      onAdmitted: () => undefined,
+    },
+    () => execProviderCommand(process.execPath, ["--version"]),
+  ).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ kind: "held", reasonCode: "MEMORY_CAPACITY" });
+  expect(clock.sleeps).toEqual([]);
+  expect(holds).toEqual([]);
+  const calls = helperCalls();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toBe(calls[0]!.replace("reserve", "release"));
 });

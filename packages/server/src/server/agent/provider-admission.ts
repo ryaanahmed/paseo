@@ -187,6 +187,11 @@ export async function withProviderAdmissionWait<T>(
   }
 }
 
+// Runs an operation with no admission wait, even inside a launch's scope.
+function withoutProviderAdmissionWait<T>(operation: () => Promise<T>): Promise<T> {
+  return admissionWaitScopes.run({ wait: null }, operation);
+}
+
 function currentAdmissionWait(): ProviderAdmissionWait | null {
   return admissionWaitScopes.getStore()?.wait ?? null;
 }
@@ -502,12 +507,15 @@ export async function spawnProviderProcess(
   return launch.spawn(command, args, options);
 }
 
+// Run-to-completion probes (version, auth, diagnostics) never wait on admission.
+// Providers cache some probe promises client-wide, so a probe first started by a
+// waiting launch would otherwise hold every catalog or diagnostic caller sharing it.
 export async function execProviderCommand(
   command: string,
   args: string[],
   options?: Parameters<typeof execCommand>[2],
 ): ReturnType<typeof execCommand> {
-  const ticket = await prepareProviderLaunch();
+  const ticket = await withoutProviderAdmissionWait(() => prepareProviderLaunch());
   const launch = ticket.command(command, args);
   return execCommand(launch.command, launch.args, options);
 }

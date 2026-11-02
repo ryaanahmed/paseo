@@ -175,7 +175,9 @@ the helper's FIFO. The daemon withdraws the request when the wait is canceled or
 minute bound, and returns a grant that lands after cancellation. Only agent launches wait:
 cold create, resume, reload, a turn that starts a lazy runtime, and native queued-message
 preparation. Utility, catalog, version and import launches outside those paths make one
-attempt and fail fast, so a held host cannot hang an API call.
+attempt and fail fast, so a held host cannot hang an API call. Run-to-completion probes through
+`execProviderCommand` fail fast even inside a waiting launch, because providers share cached
+probe promises across callers.
 
 Close, archive, Stop and daemon shutdown abort an agent's wait before they take its lifecycle
 lane. A resident agent shows the hold, the recovery and the failure as timeline notifications;
