@@ -59,8 +59,15 @@ async function run(
         }),
         schema,
       };
-    if (action === "ls") return { type: "list", data: (await client.listHosts()).hosts, schema };
-    const host = (await client.listHosts()).hosts.find((entry) => entry.registrationId === id);
+    if (action === "ls")
+      return {
+        type: "list",
+        data: (await client.listHosts({ includePeerHosts: true })).hosts,
+        schema,
+      };
+    const host = (await client.listHosts({ includePeerHosts: true })).hosts.find(
+      (entry) => entry.registrationId === id,
+    );
     if (!host) throw { code: "host_unknown", message: `Unknown registration ${id}` };
     if (action === "inspect")
       return {

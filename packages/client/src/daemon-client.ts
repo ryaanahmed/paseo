@@ -1688,20 +1688,20 @@ export class DaemonClient {
         code: "unsupported_capability",
       });
   }
-  async listHosts(): Promise<HostDirectory> {
+  async listHosts(options: { includePeerHosts?: boolean } = {}): Promise<HostDirectory> {
     this.requireConnectedHosts();
     return (
       await this.sendCorrelatedSessionRequest({
-        message: { type: "hosts.list.request" },
+        message: { type: "hosts.list.request", ...options },
         responseType: "hosts.list.response",
       })
     ).directory;
   }
-  observeHosts(): OwnedSubscription<HostDirectory> {
+  observeHosts(options: { includePeerHosts?: boolean } = {}): OwnedSubscription<HostDirectory> {
     this.requireConnectedHosts();
     return this.owned.observe(async (accept) => {
       const result = await this.sendCorrelatedSessionRequest({
-        message: { type: "hosts.list.request", observe: true },
+        message: { type: "hosts.list.request", observe: true, ...options },
         responseType: "hosts.list.response",
       });
       if (!result.subscriptionId) throw new Error("Host omitted subscription identity");

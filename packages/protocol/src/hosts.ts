@@ -42,6 +42,7 @@ export const HostsListRequestSchema = z.object({
   type: z.literal("hosts.list.request"),
   requestId: z.string(),
   observe: z.boolean().optional(),
+  includePeerHosts: z.boolean().optional(),
 });
 export const HostsAddRequestSchema = z.object({
   type: z.literal("hosts.add.request"),

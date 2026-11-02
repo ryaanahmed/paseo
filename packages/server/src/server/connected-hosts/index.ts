@@ -132,11 +132,13 @@ export class ConnectedHosts {
       this.start(row);
     }
   }
-  async list(): Promise<HostDirectory> {
+  async list(options: { includePeerHosts?: boolean } = {}): Promise<HostDirectory> {
     await this.ready;
     return {
       self: { ...this.self },
-      hosts: this.rows.map((row) => this.summary(row)),
+      hosts: this.rows
+        .filter((row) => options.includePeerHosts || !row.credentialFile)
+        .map((row) => this.summary(row)),
     };
   }
   observe(changed: () => void): () => void {
@@ -422,6 +424,7 @@ export class ConnectedHosts {
     return retry;
   }
   async openRoute(input: {
+    purpose: "client" | "agent";
     serverId: string;
     scopeId: string;
     sourceId: string;
@@ -434,6 +437,13 @@ export class ConnectedHosts {
     await this.ready;
     const row = this.rows.find((entry) => entry.serverId === input.serverId);
     if (!row) throw new HostError("host_unknown", `Unknown host ${input.serverId}`, input.serverId);
+    // Peer grants cannot supply the workspace access expected by viewing clients.
+    if (row.credentialFile && input.purpose === "client")
+      throw new HostError(
+        "permission_denied",
+        "This host registration supports peer messages only",
+        input.serverId,
+      );
     if (!row.enabled)
       throw new HostError(
         "host_disabled",

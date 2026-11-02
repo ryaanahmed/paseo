@@ -50,7 +50,7 @@ export function createToolHosts(
   } = { permissions: OWNER_PERMISSIONS, sourceId: "mcp", originSessionId: "mcp" },
 ): ToolHosts {
   return {
-    directory: () => hosts.list(),
+    directory: () => hosts.list({ includePeerHosts: true }),
     async use(serverId, action) {
       const lifetime = new AbortController();
       const transportFactory: DaemonTransportFactory = () => {
@@ -62,6 +62,7 @@ export function createToolHosts(
         let route: Awaited<ReturnType<ConnectedHosts["openRoute"]>> | undefined;
         void hosts
           .openRoute({
+            purpose: "agent",
             serverId,
             scopeId: randomUUID(),
             sourceId: context.sourceId,

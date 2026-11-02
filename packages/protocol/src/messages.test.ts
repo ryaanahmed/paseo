@@ -548,3 +548,11 @@ test("agent messages are an optional semantic payload on existing tool rows", ()
     }).success,
   ).toBe(false);
 });
+
+test("host discovery accepts legacy requests and optional peer management selection", () => {
+  const legacy = { type: "hosts.list.request", requestId: "hosts" };
+  expect(SessionInboundMessageSchema.parse(legacy)).toEqual(legacy);
+  expect(
+    SessionInboundMessageSchema.parse({ ...legacy, observe: true, includePeerHosts: true }),
+  ).toEqual({ ...legacy, observe: true, includePeerHosts: true });
+});

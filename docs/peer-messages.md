@@ -14,4 +14,6 @@ Issue the grant through a local daemon connection or TLS; an unencrypted externa
 
 The CLI requires `PASEO_AGENT_ID` to identify a sender on its local daemon for an agent message. A missing or nonlocal identity is rejected; it never becomes human input. Use `--as-user` explicitly for a human message. A human send to another daemon selects that target with `--host`; `--server` selects a peer destination from the local origin daemon.
 
+Peer registrations are excluded from ordinary host discovery and cannot open viewing routes. Administrator `paseo host` commands request the management directory explicitly, including peer registrations. Cached app routes to a peer registration fail before handshake, allowing the app to use an ordinary connection. Agent delivery keeps using the authenticated peer route and its restricted permissions.
+
 A host-link grant authenticates possession by the connecting origin daemon and binds its registered server ID. It does not authenticate an individual agent process. Processes running as the same OS user can still access local agent context and daemon credentials under Paseo's existing local trust boundary; the peer envelope and local sender lookup prevent accidental misattribution, not cryptographic impersonation between those processes.
