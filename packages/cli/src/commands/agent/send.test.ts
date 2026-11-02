@@ -474,3 +474,9 @@ it.each([
     /cannot be used with option/,
   );
 });
+
+it("describes queue as the agent default in steering help", () => {
+  const command = addSendOptions(new Command("send"));
+  expect(command.helpInformation()).toContain("agent messages queue by default");
+  expect(command.helpInformation()).not.toContain("default for agent messages");
+});

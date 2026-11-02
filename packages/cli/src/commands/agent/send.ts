@@ -67,7 +67,7 @@ export function addSendOptions(cmd: Command): Command {
     .option("--as-user", "Send through the legacy human message path")
     .option("--interrupt", "Interrupt the active turn (default for human messages)")
     .addOption(
-      new Option("--steer", "Steer the active turn (default for agent messages)").conflicts([
+      new Option("--steer", "Steer the active turn (agent messages queue by default)").conflicts([
         "interrupt",
         "queue",
       ]),
