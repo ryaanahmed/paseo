@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
@@ -8,6 +8,8 @@ export const PRIVATE_FILE_MODE = 0o600;
 function applyPrivateMode(target: string, mode: number): void {
   if (process.platform === "win32") return;
   try {
+    // Reading an already-private file must preserve its filesystem revision.
+    if ((statSync(target).mode & 0o7777) === mode) return;
     chmodSync(target, mode);
   } catch {
     // Permissions are not portable; creation must still work on such filesystems.

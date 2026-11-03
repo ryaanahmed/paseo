@@ -824,6 +824,25 @@ describe.skipIf(process.platform === "win32")("persisted config file permissions
     }
   });
 
+  test("reading private config preserves its filesystem revision", () => {
+    const home = createTempHome();
+    const configPath = path.join(home, "config.json");
+    try {
+      loadPersistedConfig(home);
+      const before = statSync(configPath, { bigint: true });
+      const beforeDirectory = statSync(home, { bigint: true });
+
+      loadPersistedConfig(home);
+      readPersistedConfig(home);
+
+      expect(statSync(configPath, { bigint: true }).ctimeNs).toBe(before.ctimeNs);
+      expect(statSync(home, { bigint: true }).ctimeNs).toBe(beforeDirectory.ctimeNs);
+      expect(modeOf(configPath)).toBe(PRIVATE_FILE_MODE);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("saves config.json with private permissions", () => {
     const parent = createTempHome();
     const home = path.join(parent, "home");
