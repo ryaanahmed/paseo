@@ -37,14 +37,38 @@ import {
   type ProviderAdmissionRouteResolver,
 } from "./provider-admission-journal.js";
 
-// Pass-through file system with one switchable fault: the temporary unlink that
-// follows a committed intent link.
-const faults = vi.hoisted(() => ({ failTemporaryUnlink: false }));
+import {
+  initializeProviderAdmissionJournal,
+  stopProviderAdmissions,
+  finalizeProviderAdmissions,
+  reconcileProviderAdmissions,
+  getProviderAdmissionJournalStatus,
+} from "./provider-admission.js";
+
+// Pass-through filesystem with faults and pauses at the durable write boundaries.
+const faults = vi.hoisted(() => ({
+  failTemporaryUnlink: false,
+  pauseTemporaryUnlink: null as (() => Promise<void>) | null,
+  pauseSettledLink: null as (() => Promise<void>) | null,
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    link: async (...args: Parameters<typeof actual.link>) => {
+      if (faults.pauseSettledLink && String(args[1]).includes("/settled/")) {
+        const pause = faults.pauseSettledLink;
+        faults.pauseSettledLink = null;
+        await pause();
+      }
+      return actual.link(...args);
+    },
     unlink: async (file: Parameters<typeof actual.unlink>[0]) => {
+      if (faults.pauseTemporaryUnlink && String(file).endsWith(".tmp")) {
+        const pause = faults.pauseTemporaryUnlink;
+        faults.pauseTemporaryUnlink = null;
+        await pause();
+      }
       if (faults.failTemporaryUnlink && String(file).endsWith(".tmp")) {
         faults.failTemporaryUnlink = false;
         throw Object.assign(new Error("injected EIO"), { code: "EIO" });
@@ -619,3 +643,53 @@ test.each([
   await expect(open(root)).rejects.toThrow(code);
   expect((await ProviderAdmissionJournal.inspect(directory)).error).toContain(code);
 });
+
+test.each(["intent", "terminal move"] as const)(
+  "stop/finalize cannot forget a pending %s write while the active index is empty",
+  async (boundary) => {
+    const root = await disposableRoot();
+    const journal = await open(root, async () => "released");
+    vi.stubEnv("PASEO_PROVIDER_ADMISSION", "disabled");
+    const load = vi.spyOn(ProviderAdmissionJournal, "open").mockResolvedValue(journal);
+    await initializeProviderAdmissionJournal({ paseoHome: root, executionRoot: root });
+    load.mockRestore();
+    if (boundary === "terminal move") await admitRequest(journal, "runtime-one");
+
+    let resume = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      const pause = async () => {
+        resolve();
+        await gate;
+      };
+      if (boundary === "intent") faults.pauseTemporaryUnlink = pause;
+      else faults.pauseSettledLink = pause;
+    });
+    const writing =
+      boundary === "intent"
+        ? admitRequest(journal, "runtime-one")
+        : journal.settleWithoutRelease("runtime-one", "not-sent", "fixture never called helper");
+    try {
+      await reached;
+      expect(journal.hasUnresolved()).toBe(false);
+      await stopProviderAdmissions();
+      await expect(finalizeProviderAdmissions()).rejects.toThrow("cleanup is still running");
+      await expect(
+        initializeProviderAdmissionJournal({ paseoHome: root, executionRoot: root }),
+      ).rejects.toThrow("already initialized");
+      expect(getProviderAdmissionJournalStatus().initialized).toBe(true);
+    } finally {
+      resume();
+      await writing;
+      journal.releaseLive("runtime-one");
+      await reconcileProviderAdmissions();
+      await stopProviderAdmissions();
+      await finalizeProviderAdmissions();
+      vi.unstubAllEnvs();
+    }
+    expect(getProviderAdmissionJournalStatus().initialized).toBe(false);
+    expect(journal.isQuiescent()).toBe(true);
+  },
+);

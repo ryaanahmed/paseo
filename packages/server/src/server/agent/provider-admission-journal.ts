@@ -229,6 +229,7 @@ export class ProviderAdmissionJournal {
   private readonly recoveryRequired = new Set<string>();
   private readonly stopController = new AbortController();
   private mutation: Promise<void> = Promise.resolve();
+  private pendingMutations = 0;
   private stopping = false;
 
   private constructor(
@@ -306,6 +307,8 @@ export class ProviderAdmissionJournal {
   isQuiescent(): boolean {
     return (
       this.records.size === 0 &&
+      this.laneLocks.size === 0 &&
+      this.pendingMutations === 0 &&
       this.inFlight.size === 0 &&
       this.attempts.size === 0 &&
       this.retries.size === 0
@@ -824,7 +827,12 @@ export class ProviderAdmissionJournal {
   }
 
   private mutate<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.mutation.then(operation);
+    // Count queued and running writes, including the interval before indexing
+    // an intent and the terminal move after its record leaves the active index.
+    this.pendingMutations++;
+    const next = this.mutation.then(operation).finally(() => {
+      this.pendingMutations--;
+    });
     this.mutation = next.then(
       () => undefined,
       () => undefined,
