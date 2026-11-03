@@ -8,7 +8,11 @@ import type { Logger } from "pino";
 
 import { findExecutable } from "../../../../executable-resolution/executable-resolution.js";
 import { type SpawnProcessOptions } from "../../../../utils/spawn.js";
-import { spawnProviderProcess, getProviderRuntimeId } from "../../provider-admission.js";
+import {
+  spawnProviderProcess,
+  getProviderRuntimeId,
+  withProviderAdmissionOwner,
+} from "../../provider-admission.js";
 import { terminateWithTreeKill, type ProcessTerminator } from "../../../../utils/tree-kill.js";
 import type { ManagedProcessRegistry } from "../../../managed-processes/managed-processes.js";
 import {
@@ -343,12 +347,18 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
       runtimeSettings: this.runtimeSettings,
       overlays: [launchEnv, bridgeEnv],
     });
-    const serverProcess = await this.spawnServerProcess(launchPrefix.command, serverArgs, {
-      cwd: serverCwd,
-      detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      baseEnv: environment,
-    });
+    // A shared server belongs to this daemon operation, not the first session
+    // that happened to request it. Its unresolved start fences later generations.
+    const serverProcess = await withProviderAdmissionOwner(
+      { kind: "daemon-operation", id: "provider:opencode:shared-server" },
+      async () =>
+        this.spawnServerProcess(launchPrefix.command, serverArgs, {
+          cwd: serverCwd,
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "pipe", "pipe"],
+          baseEnv: environment,
+        }),
+    );
     const managedProcessRecord = this.recordManagedServerProcess({
       process: serverProcess,
       command: launchPrefix.command,

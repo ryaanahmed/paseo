@@ -1,4 +1,5 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,9 +17,15 @@ import type {
   AgentStreamEvent,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
+import { resolveProviderAdmissionRoute } from "./provider-admission-route.js";
+import { fixtureRegistration } from "./provider-admission-journal.fixture.js";
 import { providerAdmissionOwner } from "./provider-admission-owner.js";
 import {
   execProviderCommand,
+  initializeProviderAdmissionJournal,
+  reconcileProviderAdmissions,
+  stopProviderAdmissions,
+  finalizeProviderAdmissions,
   prepareProviderLaunch,
   ProviderAdmissionBlocked,
   withProviderAdmissionWait,
@@ -245,9 +252,11 @@ async function notices(manager: AgentManager, agentId: string) {
   );
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), "paseo-admission-wait-"));
-  helperDirectory = mkdtempSync(join(directory, "helper-"));
+  execFileSync("git", ["init", "-q", directory]);
+  helperDirectory = join(directory, "build");
+  mkdirSync(helperDirectory);
   const helper = join(helperDirectory, "worker");
   writeFileSync(helper, HELPER_SOURCE);
   chmodSync(helper, 0o755);
@@ -256,10 +265,25 @@ beforeEach(() => {
   vi.stubEnv("PASEO_PROVIDER_ADMISSION", "required");
   vi.stubEnv("PASEO_PROVIDER_ADMISSION_HELPER", helper);
   vi.stubEnv("PASEO_PROVIDER_ADMISSION_BYTES", "1024");
+  const executionRoot = join(directory, "runtime", "agent-executions");
+  vi.stubEnv("PASEO_PROVIDER_ADMISSION_REGISTRATION", join(directory, "owner.json"));
+  vi.stubEnv("PASEO_PROVIDER_ADMISSION_EPOCH", fixtureRegistration.consumerEpoch);
+  vi.stubEnv("PASEO_PROVIDER_ADMISSION_MANIFEST", fixtureRegistration.coverageManifestDigest);
+  const route = await resolveProviderAdmissionRoute(helper);
   vi.spyOn(providerAdmissionOwner, "isReady").mockReturnValue(true);
+  vi.spyOn(providerAdmissionOwner, "getRegistration").mockReturnValue({
+    ...fixtureRegistration,
+    executionRoot,
+    linuxBootId: route.linuxBootId,
+    owner: { ...fixtureRegistration.owner, executablePath: helper, sha256: route.helperSha256 },
+  });
+  await initializeProviderAdmissionJournal({ paseoHome: directory, executionRoot });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await stopProviderAdmissions();
+  await reconcileProviderAdmissions();
+  await finalizeProviderAdmissions();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(directory, { recursive: true, force: true });

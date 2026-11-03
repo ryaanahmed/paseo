@@ -47,11 +47,22 @@ test("missing owner and physical owner closure close new admission", async () =>
     }),
   });
   expect(owner.isReady()).toBe(false);
+  expect(owner.getRegistration()).toBeNull();
   await owner.start(config);
   expect(owner.isReady()).toBe(true);
+  expect(owner.getRegistration()).toEqual(JSON.parse(registration()).registration);
+  const snapshot = owner.getRegistration();
+  if (!snapshot) throw new Error("Expected registered owner");
+  snapshot.roles.length = 0;
+  expect(owner.getRegistration()?.roles).toEqual([
+    "provider-launch",
+    "utility-launch",
+    "native-queue",
+  ]);
   close();
   await Promise.resolve();
   expect(owner.isReady()).toBe(false);
+  expect(owner.getRegistration()).toBeNull();
   owner.stop();
   expect(stops).toBe(1);
 });

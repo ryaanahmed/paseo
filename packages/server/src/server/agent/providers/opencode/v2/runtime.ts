@@ -5,7 +5,11 @@ import type { V2Api } from "./api.js";
 import { randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import type { Logger } from "pino";
-import { spawnProviderProcess, getProviderRuntimeId } from "../../../provider-admission.js";
+import {
+  spawnProviderProcess,
+  getProviderRuntimeId,
+  withProviderAdmissionOwner,
+} from "../../../provider-admission.js";
 import { terminateWithTreeKill } from "../../../../../utils/tree-kill.js";
 import {
   createProviderEnvSpec,
@@ -167,15 +171,19 @@ export class V2Runtime {
       ? await this.options.decorateEnv(configured)
       : decorateOpenCodeV2Env(configured, await materializeOpenCodeV2Plugin(resolvePaseoHome()));
     const args = [...launch.args, "serve", "--hostname", "127.0.0.1", "--port", "0"];
-    const process = await spawnProviderProcess(launch.command, args, {
-      cwd,
-      detached: globalThis.process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      ...createProviderEnvSpec({
-        runtimeSettings: settings,
-        overlays: [{ ...decorated, OPENCODE_PASSWORD: password }],
-      }),
-    });
+    const process = await withProviderAdmissionOwner(
+      { kind: "daemon-operation", id: "provider:opencode:v2-server" },
+      () =>
+        spawnProviderProcess(launch.command, args, {
+          cwd,
+          detached: globalThis.process.platform !== "win32",
+          stdio: ["ignore", "pipe", "pipe"],
+          ...createProviderEnvSpec({
+            runtimeSettings: settings,
+            overlays: [{ ...decorated, OPENCODE_PASSWORD: password }],
+          }),
+        }),
+    );
     const processAbort = new AbortController();
     const exited = new Promise<Error>((resolve) =>
       process.once("exit", (code) => {

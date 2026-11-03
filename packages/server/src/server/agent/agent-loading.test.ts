@@ -1,7 +1,15 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { prepareProviderLaunch, type ProviderAdmissionPorts } from "./provider-admission.js";
+import { ProviderAdmissionJournal } from "./provider-admission-journal.js";
+import {
+  fixtureBinding,
+  fixtureRegistration,
+  scriptedRoute,
+  noRetryPolicy,
+} from "./provider-admission-journal.fixture.js";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentManager } from "./agent-manager.js";
@@ -17,6 +25,112 @@ import type {
   AgentSessionConfig,
 } from "./agent-sdk-types.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
+
+// Keep disposable loader tests independent of the host service admission settings.
+beforeEach(() => vi.stubEnv("PASEO_PROVIDER_ADMISSION", "disabled"));
+afterEach(() => vi.unstubAllEnvs());
+
+test("a failed metadata withdrawal survives loader eviction and fences another admission ID", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-admission-"));
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const agentId = "00000000-0000-4000-8000-000000000411";
+  let allocated = 0;
+  const reserves: string[] = [];
+  const releases: string[] = [];
+  const release = async (id: string): Promise<"released"> => {
+    releases.push(id);
+    throw new Error("scripted withdrawal unavailable");
+  };
+  const journal = await ProviderAdmissionJournal.open({
+    directory: path.join(root, "journal"),
+    binding: fixtureBinding,
+    create: true,
+    cleanupPolicy: noRetryPolicy,
+    resolveRoute: scriptedRoute(),
+    release: (record) => release(record.requestId),
+  });
+  const ports: ProviderAdmissionPorts = {
+    registration: () => fixtureRegistration,
+    newRuntimeId: () => `metadata-request-${++allocated}`,
+    newWorkerIntentId: () => {
+      throw new Error("Stored metadata must not request a worker permit");
+    },
+    reserve: async (_config, id) => {
+      reserves.push(id);
+      return JSON.stringify({
+        status: "blocked",
+        id,
+        retryable: true,
+        reasonCode: "TELEMETRY_MISSING",
+        reason: "scripted missing sample",
+      });
+    },
+    permit: async () => {
+      throw new Error("Unexpected worker permit");
+    },
+    cancel: (_config, id) => release(id),
+    spawn: () => {
+      throw new Error("Metadata fixture must never spawn a provider");
+    },
+  };
+  const client = createTestAgentClients().codex;
+  client.resumeSession = async () => {
+    await prepareProviderLaunch(
+      { helper: fixtureBinding.helper, bytes: fixtureBinding.bytes },
+      ports,
+      journal,
+    );
+    throw new Error("Missing telemetry must prevent a grant");
+  };
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    providerAdmissionWaitPolicy: {
+      timeoutMs: 0,
+      retryIntervalMs: 5_000,
+      now: () => 0,
+      sleep: async () => undefined,
+    },
+  });
+  try {
+    await storage.upsert({
+      id: agentId,
+      provider: "codex",
+      cwd: root,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      labels: {},
+      lastStatus: "closed",
+      config: {},
+      persistence: { provider: "codex", sessionId: "scripted-metadata-session" },
+    });
+    vi.stubEnv("PASEO_PROVIDER_ADMISSION", "required");
+    vi.stubEnv("PASEO_PROVIDER_ADMISSION_HELPER", fixtureBinding.helper);
+    vi.stubEnv("PASEO_PROVIDER_ADMISSION_BYTES", String(fixtureBinding.bytes));
+    const load = () =>
+      ensureAgentLoaded(agentId, { agentManager: manager, agentStorage: storage, logger });
+    await expect(load()).rejects.toThrow("reconciliation");
+    await expect(load()).rejects.toThrow("unsettled");
+    expect(allocated).toBe(1);
+    expect(reserves).toEqual(["metadata-request-1"]);
+    expect(releases).toEqual(["metadata-request-1", "metadata-request-1"]);
+    expect(journal.status().unresolved).toEqual([
+      expect.objectContaining({
+        requestId: "metadata-request-1",
+        owner: { kind: "agent", id: agentId },
+        state: "withdrawing",
+      }),
+    ]);
+    expect(manager.getAgent(agentId)).toBeNull();
+  } finally {
+    vi.unstubAllEnvs();
+    await manager.flush();
+    await storage.flush();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("loads archived records for history and active records with the interactive default", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "agent-loading-purpose-"));
@@ -165,8 +279,7 @@ test("loads an archived agent's history after its working directory is removed",
     // history afterwards, and the turn is finalized only once that append lands.
     // Archive after the turn is finalized so the transcript this test reads back is
     // already on disk when the worktree goes away.
-    const finished = await manager.waitForAgentEvent(agent.id);
-    expect(finished.status).toBe("idle");
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle"));
     await manager.archiveAgent(agent.id);
     await manager.closeAgent(agent.id);
     await manager.flush();

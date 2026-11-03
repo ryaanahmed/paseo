@@ -9,19 +9,21 @@ const identitySchema = z.object({
   executablePath: z.string().startsWith("/"),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
 });
+export const providerAdmissionRegistrationSchema = z.object({
+  schema: z.literal(1),
+  executionRoot: z.string().startsWith("/"),
+  linuxBootId: z.string().uuid(),
+  consumerEpoch: z.string().regex(/^[0-9a-f]{32}$/),
+  coverageManifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  owner: identitySchema,
+  parent: identitySchema,
+  roles: z.array(z.enum(["provider-launch", "utility-launch", "native-queue"])),
+});
+
 const registrationSchema = z.object({
   status: z.literal("registered"),
   registrationPath: z.string(),
-  registration: z.object({
-    schema: z.literal(1),
-    executionRoot: z.string().startsWith("/"),
-    linuxBootId: z.string().uuid(),
-    consumerEpoch: z.string().regex(/^[0-9a-f]{32}$/),
-    coverageManifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
-    owner: identitySchema,
-    parent: identitySchema,
-    roles: z.array(z.enum(["provider-launch", "utility-launch", "native-queue"])),
-  }),
+  registration: providerAdmissionRegistrationSchema,
 });
 
 export interface AdmissionOwnerConfig {
@@ -98,11 +100,18 @@ export class ProviderAdmissionOwner {
   private handle: AdmissionOwnerHandle | null = null;
   private ready = false;
   private generation = 0;
+  private registration: z.infer<typeof registrationSchema>["registration"] | null = null;
 
   constructor(private readonly ports: AdmissionOwnerPorts = { start: startOwner }) {}
 
   isReady(): boolean {
     return this.ready;
+  }
+
+  getRegistration(): z.infer<typeof registrationSchema>["registration"] | null {
+    // Admission intents bind the registration validated for this owner run;
+    // environment values alone do not prove a registered daemon identity.
+    return this.ready && this.registration ? structuredClone(this.registration) : null;
   }
 
   async start(config: AdmissionOwnerConfig): Promise<void> {
@@ -113,7 +122,10 @@ export class ProviderAdmissionOwner {
     let closed = false;
     void handle.closed.then(() => {
       closed = true;
-      if (generation === this.generation) this.ready = false;
+      if (generation === this.generation) {
+        this.ready = false;
+        this.registration = null;
+      }
       return undefined;
     });
     try {
@@ -133,6 +145,7 @@ export class ProviderAdmissionOwner {
       ) {
         throw new Error("Provider admission owner identity or coverage does not match");
       }
+      this.registration = record;
       this.ready = true;
     } catch (error) {
       handle.stop();
@@ -143,6 +156,7 @@ export class ProviderAdmissionOwner {
   stop(): void {
     this.generation++;
     this.ready = false;
+    this.registration = null;
     this.handle?.stop();
     this.handle = null;
   }

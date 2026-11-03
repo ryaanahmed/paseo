@@ -5,6 +5,8 @@ import {
   providerAdmissionConfig,
   permitNewProviderWorker,
   recordProviderExecution,
+  reconcileProviderAdmissions,
+  withProviderAdmissionOwner,
   withProviderAdmissionWait,
   type ProviderAdmissionHold,
   type ProviderAdmissionWaitPolicy,
@@ -1068,8 +1070,10 @@ export class AgentManager {
     agentId: string,
     operation: () => Promise<T>,
   ): Promise<T> {
-    if (!providerAdmissionConfig()) return operation();
-    return this.runInProviderAdmissionWaitScope(agentId, operation);
+    return withProviderAdmissionOwner({ kind: "agent", id: agentId }, () => {
+      if (!providerAdmissionConfig()) return operation();
+      return this.runInProviderAdmissionWaitScope(agentId, operation);
+    });
   }
 
   private async runInProviderAdmissionWaitScope<T>(
@@ -1549,12 +1553,16 @@ export class AgentManager {
       providerEntries.map(async ([provider, client]) => {
         try {
           const sessions = await withTimeout(
-            client.listImportableSessions!({
-              limit: options?.limit,
-              query: options?.query,
-              scanLimit: options?.scanLimit,
-              cwd: options?.cwd,
-            }),
+            withProviderAdmissionOwner(
+              { kind: "daemon-operation", id: `provider:${provider}:import-list` },
+              () =>
+                client.listImportableSessions!({
+                  limit: options?.limit,
+                  query: options?.query,
+                  scanLimit: options?.scanLimit,
+                  cwd: options?.cwd,
+                }),
+            ),
             IMPORTABLE_SESSION_LIST_TIMEOUT_MS,
             `Timed out listing importable sessions for provider '${provider}' after ${IMPORTABLE_SESSION_LIST_TIMEOUT_MS}ms`,
           );
@@ -1603,6 +1611,13 @@ export class AgentManager {
     return true;
   }
 
+  private checkProviderAvailable(client: AgentClient): Promise<boolean> {
+    return withProviderAdmissionOwner(
+      { kind: "daemon-operation", id: `provider:${client.provider}:availability` },
+      () => client.isAvailable(),
+    );
+  }
+
   async listProviderAvailability(): Promise<ProviderAvailability[]> {
     return Promise.all(
       Array.from(this.clients.keys()).map((provider) => this.getProviderAvailability(provider)),
@@ -1620,7 +1635,7 @@ export class AgentManager {
     }
 
     try {
-      const available = await client.isAvailable();
+      const available = await this.checkProviderAvailable(client);
       return {
         provider,
         available,
@@ -1638,12 +1653,19 @@ export class AgentManager {
   }
 
   async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
+    return withProviderAdmissionOwner(
+      { kind: "daemon-operation", id: `provider:${config.provider}:draft-commands` },
+      () => this.listDraftCommandsOwned(config),
+    );
+  }
+
+  private async listDraftCommandsOwned(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
     const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model) {
       return [];
     }
-    const available = await client.isAvailable();
+    const available = await this.checkProviderAvailable(client);
     if (!available) {
       throw new Error(
         `Provider '${normalizedConfig.provider}' is not available. Please ensure the CLI is installed.`,
@@ -1675,12 +1697,19 @@ export class AgentManager {
   }
 
   async listDraftFeatures(config: AgentSessionConfig): Promise<AgentFeature[]> {
+    return withProviderAdmissionOwner(
+      { kind: "daemon-operation", id: `provider:${config.provider}:draft-features` },
+      () => this.listDraftFeaturesOwned(config),
+    );
+  }
+
+  private async listDraftFeaturesOwned(config: AgentSessionConfig): Promise<AgentFeature[]> {
     const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model && !client.listFeatures) {
       return [];
     }
-    const available = await client.isAvailable();
+    const available = await this.checkProviderAvailable(client);
     if (!available) {
       throw new Error(
         `Provider '${normalizedConfig.provider}' is not available. Please ensure the CLI is installed.`,
@@ -1839,7 +1868,7 @@ export class AgentManager {
     const session = await this.runWithProviderAdmissionWait(resolvedAgentId, () =>
       client.createSession(providerLaunchConfig, launchContext, createOptions),
     );
-    await this.requireExternalMcpSupport(session, storedConfig);
+    await this.requireExternalMcpSupport({ session, storedConfig, agentId: resolvedAgentId });
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       labels: options.labels,
       initialTitle: options.initialTitle,
@@ -1958,7 +1987,7 @@ export class AgentManager {
       { purpose },
     );
     const client = this.requireClient(handle.provider);
-    const available = await client.isAvailable();
+    const available = await this.checkProviderAvailable(client);
     if (!available) {
       throw new Error(
         `Provider '${handle.provider}' is not available. Please ensure the CLI is installed.`,
@@ -1981,7 +2010,7 @@ export class AgentManager {
     const session = await this.runWithProviderAdmissionWait(resolvedAgentId, () =>
       client.resumeSession(handle, providerLaunchConfig, launchContext, currentResumeOptions),
     );
-    await this.requireExternalMcpSupport(session, storedConfig);
+    await this.requireExternalMcpSupport({ session, storedConfig, agentId: resolvedAgentId });
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       ...options,
       persistence: handle,
@@ -2051,12 +2080,15 @@ export class AgentManager {
       { reason: "import", purpose: "interactive", workspaceId: input.workspaceId },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const imported = await client.importSession(
-      {
-        providerHandleId: input.providerHandleId,
-        cwd: input.cwd,
-      },
-      { config: providerLaunchConfig, storedConfig, launchContext },
+    const importSession = client.importSession.bind(client);
+    const imported = await this.runWithProviderAdmissionWait(resolvedAgentId, () =>
+      importSession(
+        {
+          providerHandleId: input.providerHandleId,
+          cwd: input.cwd,
+        },
+        { config: providerLaunchConfig, storedConfig, launchContext },
+      ),
     );
     let handedToRegistration = false;
     try {
@@ -2084,7 +2116,7 @@ export class AgentManager {
       return agent;
     } finally {
       if (!handedToRegistration) {
-        await this.closeUnregisteredSession(imported.session);
+        await this.closeUnregisteredSession(imported.session, resolvedAgentId);
       }
     }
   }
@@ -2175,7 +2207,7 @@ export class AgentManager {
           ? client.resumeSession(handle, providerLaunchConfig, launchContext)
           : client.createSession(providerLaunchConfig, launchContext),
       );
-      await this.requireExternalMcpSupport(session, storedConfig);
+      await this.requireExternalMcpSupport({ session, storedConfig, agentId });
       this.assertAcceptingAgentRegistrations();
 
       if (rehydrateFromDisk) {
@@ -2219,7 +2251,7 @@ export class AgentManager {
           this.paseoToolPolicies.delete(agentId);
         }
         if (session) {
-          await this.closeUnregisteredSession(session);
+          await this.closeUnregisteredSession(session, agentId);
         }
       }
     }
@@ -2246,6 +2278,7 @@ export class AgentManager {
     if (result === "timed_out") {
       throw new Error("Timed out closing previous session during refresh");
     }
+    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
   }
 
   private async waitWithTimeout(options: TimeoutOptions): Promise<TimeoutResult> {
@@ -2503,6 +2536,7 @@ export class AgentManager {
     const close = this.runLifecycleMutation(agentId, async () => {
       // A preceding reload or archive may already have closed the durable agent.
       if (this.agents.has(agentId)) await this.closeAgentRuntime(agentId);
+      else await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     });
     this.inFlightAgentCloses.set(agentId, close);
     const clearClose = () => {
@@ -2532,6 +2566,9 @@ export class AgentManager {
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
     await agent.session.close();
+    // Session close requests settlement; only the helper can prove that its
+    // physical custody is released. Keep the journal fence on any refusal.
+    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     if (this.executionStore) {
       await this.drainSessionEvents(agentId);
       await this.markExecutionUnknown(agentId, "session_closed_without_outcome");
@@ -3063,6 +3100,7 @@ export class AgentManager {
       throw new Error(`Agent not found: ${agentId}`);
     }
 
+    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     const nextRecord = await this.persistArchivedRecord(record, { archivedAt });
 
     await this.syncNativeArchiveState(record.provider, record.persistence, "archive");
@@ -4202,6 +4240,8 @@ export class AgentManager {
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
+    // Display/history deletion never erases an admission obligation.
+    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     this.discardRetainedAgentState(agentId);
     await this.deleteCommittedTimeline(agentId);
   }
@@ -4552,7 +4592,7 @@ export class AgentManager {
       return { ...managed };
     } catch (error) {
       if (!registered) {
-        await this.closeUnregisteredSession(session);
+        await this.closeUnregisteredSession(session, agentId);
       }
       throw error;
     }
@@ -4570,25 +4610,31 @@ export class AgentManager {
     }
   }
 
-  private async closeUnregisteredSession(session: AgentSession): Promise<void> {
+  private async closeUnregisteredSession(session: AgentSession, agentId: string): Promise<void> {
     try {
       await session.close();
+      await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     } catch (error) {
       this.logger.warn({ err: error }, "Failed to close unregistered agent session");
     }
   }
 
-  private async requireExternalMcpSupport(
-    session: AgentSession,
-    storedConfig: AgentSessionConfig,
-  ): Promise<void> {
+  private async requireExternalMcpSupport({
+    session,
+    storedConfig,
+    agentId,
+  }: {
+    session: AgentSession;
+    storedConfig: AgentSessionConfig;
+    agentId: string;
+  }): Promise<void> {
     if (
       Object.keys(storedConfig.mcpServers ?? {}).length === 0 ||
       session.capabilities.supportsMcpServers === true
     ) {
       return;
     }
-    await this.closeUnregisteredSession(session);
+    await this.closeUnregisteredSession(session, agentId);
     throw new Error(`Provider '${storedConfig.provider}' does not support MCP servers`);
   }
 
@@ -6411,11 +6457,15 @@ export class AgentManager {
       return undefined;
     }
     try {
-      const catalog = await client.fetchCatalog({
-        scope: "workspace",
-        cwd: config.cwd,
-        force: false,
-      });
+      const catalog = await withProviderAdmissionOwner(
+        { kind: "daemon-operation", id: `provider:${config.provider}:catalog` },
+        () =>
+          client.fetchCatalog({
+            scope: "workspace",
+            cwd: config.cwd,
+            force: false,
+          }),
+      );
       return (catalog.models.find((model) => model.isDefault) ?? catalog.models[0])?.id;
     } catch {
       // Provider may not support model listing — leave model undefined.
@@ -6555,7 +6605,7 @@ export class AgentManager {
 
     let unavailableReason: string | null = null;
     try {
-      const available = await client.isAvailable();
+      const available = await this.checkProviderAvailable(client);
       if (available) {
         return client;
       }

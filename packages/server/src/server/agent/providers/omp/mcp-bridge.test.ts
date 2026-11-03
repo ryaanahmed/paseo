@@ -3,6 +3,9 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
+import { createTestLogger } from "../../../../test-utils/test-logger.js";
+import { ProviderLaunch } from "../../provider-admission.js";
+import { OmpMcpBridge } from "./mcp-bridge.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
 
@@ -337,4 +340,36 @@ describe("OMP MCP host tools", () => {
       await omp.close();
     }
   });
+});
+
+test("closing an SDK-owned MCP process requests admission reconciliation", async () => {
+  vi.stubEnv("PASEO_PROVIDER_ADMISSION", "disabled");
+  const closed = vi.spyOn(ProviderLaunch.prototype, "physicalClosed");
+  const script = fileURLToPath(
+    new URL("../../../../../scripts/mcp-echo-test-server.mjs", import.meta.url),
+  );
+  let bridge: OmpMcpBridge | null = null;
+  try {
+    bridge = await OmpMcpBridge.connect(
+      { echo: { type: "stdio", command: process.execPath, args: [script] } },
+      fileURLToPath(new URL("../../../../../", import.meta.url)),
+      createTestLogger(),
+      process.env,
+    );
+    const identities = [...bridge.toolIdentities()];
+    expect(identities).toHaveLength(1);
+    expect(identities[0][1]).toEqual({ server: "echo", tool: "paseo_roundtrip_text" });
+    const result = await bridge.execute(
+      identities[0][0],
+      { text: "fixture" },
+      new AbortController().signal,
+    );
+    expect(result.content).toEqual([{ type: "text", text: "ECHO:fixture" }]);
+    await bridge.close();
+    expect(closed).toHaveBeenCalled();
+  } finally {
+    await bridge?.close();
+    closed.mockRestore();
+    vi.unstubAllEnvs();
+  }
 });
