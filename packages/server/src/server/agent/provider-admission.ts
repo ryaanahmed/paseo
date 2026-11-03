@@ -1044,6 +1044,8 @@ export async function reconcileProviderAdmissions(
       cause: state.error,
     });
   }
+  const journalError = journal.status().error;
+  if (journalError) throw new ProviderAdmissionBlocked(journalError);
   const remaining = await journal.reconcile(
     owner ? parseProviderAdmissionRequestOwner(owner) : undefined,
   );
@@ -1076,6 +1078,8 @@ export async function finalizeProviderAdmissions(): Promise<void> {
   if (!state) return;
   if (!state.stopping) throw new Error("Provider admissions must be stopped before finalization");
   const journal = await state.loaded.catch(() => state.journal);
+  const journalError = journal?.status().error;
+  if (journalError) throw new ProviderAdmissionBlocked(journalError);
   if (journal?.hasUnresolved()) {
     throw new ProviderAdmissionUnresolved(journal.status().unresolved);
   }
@@ -1096,7 +1100,7 @@ export function getProviderAdmissionJournalStatus(): ProviderAdmissionJournalSta
   const state = productionJournal;
   const journal = state?.journal ?? null;
   const snapshot = journal?.status() ?? { directory: "", error: null, unresolved: [] };
-  const error = state?.error ? errorText(state.error) : null;
+  const error = state?.error ? errorText(state.error) : snapshot.error;
   return {
     ...snapshot,
     error,

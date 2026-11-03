@@ -14,6 +14,7 @@ import {
 import { ProviderAdmissionJournal } from "./provider-admission-journal.js";
 import {
   finalizeProviderAdmissions,
+  reconcileProviderAdmissions,
   getProviderAdmissionJournalStatus,
   initializeProviderAdmissionJournal,
   permitNewProviderWorker,
@@ -855,6 +856,34 @@ test("a stopped, clear journal finalizes so a later daemon can initialize", asyn
       expect(getProviderAdmissionJournalStatus()).toMatchObject({ initialized: false });
     }
   } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+test("unknown journal write state refuses readiness, reconciliation and finalization", async () => {
+  vi.stubEnv("PASEO_PROVIDER_ADMISSION", "disabled");
+  const home = await disposableHome();
+  await initializeProviderAdmissionJournal({ paseoHome: home, executionRoot: home });
+  // Exercise the daemon boundary with the store's uncertain-write result. The
+  // store may have a durable intent even when its in-memory inventory is empty.
+  const status = vi.spyOn(ProviderAdmissionJournal.prototype, "status").mockReturnValue({
+    directory: path.join(home, "runtime", "provider-admissions"),
+    error: "intent may be committed: directory read failed",
+    unresolved: [],
+  });
+  try {
+    expect(getProviderAdmissionJournalStatus()).toMatchObject({
+      ready: false,
+      error: "intent may be committed: directory read failed",
+    });
+    await expect(reconcileProviderAdmissions()).rejects.toThrow("intent may be committed");
+    await stopProviderAdmissions();
+    await expect(finalizeProviderAdmissions()).rejects.toThrow("intent may be committed");
+    expect(getProviderAdmissionJournalStatus().initialized).toBe(true);
+  } finally {
+    status.mockRestore();
+    await stopProviderAdmissions();
+    await finalizeProviderAdmissions();
     vi.unstubAllEnvs();
   }
 });
