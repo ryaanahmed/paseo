@@ -3881,6 +3881,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentContextPolicy: z.boolean().optional(),
         agentExecutionOutcomes: z.boolean().optional(),
         agentRuntimeRetirement: z.boolean().optional(),
+        // Older daemons may advertise this retired capability; it has no launch semantics.
         requiredHostAdmission: z.boolean().optional(),
         agentMessageQueue: z.boolean().optional(),
         // COMPAT(canonicalSubmittedPrompts): added in v0.2.6, remove gate after 2027-01-30.

@@ -1,11 +1,7 @@
-import { prepareProviderLaunch, type ProviderLaunch } from "../../provider-admission.js";
 import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import {
-  StdioClientTransport,
-  type StdioServerParameters,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Logger } from "pino";
@@ -43,7 +39,7 @@ export class OmpMcpBridge {
       Object.entries(servers ?? {}).map(async ([serverName, config]) => {
         const client = new Client({ name: "paseo-omp-mcp", version: "1.0.0" });
         try {
-          const transport = await makeTransport(config, cwd, env);
+          const transport = makeTransport(config, cwd, env);
           await client.connect(transport, { timeout: SERVER_TIMEOUT_MS });
           const listed = await client.listTools(undefined, { timeout: SERVER_TIMEOUT_MS });
           return { serverName, client, tools: listed.tools };
@@ -112,55 +108,15 @@ export class OmpMcpBridge {
   }
 }
 
-// The SDK owns this child rather than ProviderLaunch.spawn. Its transport end
-// requests exact-ID reconciliation; helper custody still decides release.
-class AdmittedStdioTransport extends StdioClientTransport {
-  constructor(
-    parameters: StdioServerParameters,
-    private readonly ticket: ProviderLaunch,
-  ) {
-    super(parameters);
-  }
-
-  override async start(): Promise<void> {
-    const onclose = this.onclose;
-    // The MCP SDK exposes an onclose callback, not EventTarget listeners.
-    // oxlint-disable-next-line unicorn/prefer-add-event-listener
-    this.onclose = () => {
-      this.ticket.physicalClosed();
-      onclose?.();
-    };
-    try {
-      await super.start();
-    } catch (error) {
-      this.ticket.physicalClosed();
-      throw error;
-    }
-  }
-
-  override async close(): Promise<void> {
-    try {
-      await super.close();
-    } finally {
-      this.ticket.physicalClosed();
-    }
-  }
-}
-
-async function makeTransport(config: McpServerConfig, cwd: string, env: NodeJS.ProcessEnv) {
+function makeTransport(config: McpServerConfig, cwd: string, env: NodeJS.ProcessEnv) {
   if (config.type === "stdio") {
-    const ticket = await prepareProviderLaunch();
-    const launch = ticket.command(config.command, config.args ?? []);
-    return new AdmittedStdioTransport(
-      {
-        command: launch.command,
-        args: launch.args,
-        cwd,
-        env: { ...env, ...config.env } as Record<string, string>,
-        stderr: "ignore",
-      },
-      ticket,
-    );
+    return new StdioClientTransport({
+      command: config.command,
+      args: config.args,
+      cwd,
+      env: { ...env, ...config.env } as Record<string, string>,
+      stderr: "ignore",
+    });
   }
   if (config.type === "http") {
     return new StreamableHTTPClientTransport(new URL(config.url), {

@@ -2145,13 +2145,3 @@ test("settled worker archive gates by capability and returns exact identity rece
   });
   await client.close();
 });
-
-test("required host admission is absent on old or disabled daemons", async () => {
-  const old = await connectClient({});
-  expect(old.client.agents.supportsRequiredHostAdmission()).toBe(false);
-  await old.client.close();
-  FakeWebSocket.instances.length = 0;
-  const { client } = await connectClient({ requiredHostAdmission: true });
-  expect(client.agents.supportsRequiredHostAdmission()).toBe(true);
-  await client.close();
-});

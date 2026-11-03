@@ -1,4 +1,3 @@
-import { getProviderRuntimeId } from "../provider-admission.js";
 import { ACPProviderOptionsSchema } from "./acp-options.js";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -123,11 +122,7 @@ import {
   buildStringCommandShellInvocation,
   createStringCommandShellEnvOverlay,
 } from "../../../utils/string-command-shell.js";
-import {
-  spawnProviderProcess,
-  spawnProviderChild,
-  withProviderAdmissionOwner,
-} from "../provider-admission.js";
+import { spawnProcess } from "../../../utils/spawn.js";
 import {
   type DiagnosticEntry,
   toDiagnosticErrorMessage,
@@ -1405,18 +1400,14 @@ export class ACPAgentClient implements AgentClient {
     client: ACPClient = this.buildProbeClient(),
   ): Promise<ACPProcessTransport> {
     const { command, args } = await this.resolveLaunchCommand();
-    const child = await withProviderAdmissionOwner(
-      { kind: "daemon-operation", id: `provider:${this.provider}:metadata` },
-      () =>
-        spawnProviderProcess(command, args, {
-          cwd: process.cwd(),
-          ...createProviderEnvSpec({
-            runtimeSettings: this.runtimeSettings,
-            overlays: [launchEnv],
-          }),
-          stdio: ["pipe", "pipe", "pipe"],
-        }),
-    );
+    const child = spawnProcess(command, args, {
+      cwd: process.cwd(),
+      ...createProviderEnvSpec({
+        runtimeSettings: this.runtimeSettings,
+        overlays: [launchEnv],
+      }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     assertChildWithPipes(child);
 
     const stderrChunks: string[] = [];
@@ -1908,16 +1899,6 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     }
 
     return result;
-  }
-
-  getPhysicalRuntimeId(): string | null {
-    return getProviderRuntimeId(this.child);
-  }
-
-  async prepareRuntime(): Promise<void> {
-    if (this.closed || !this.connection || !this.sessionId) {
-      throw new Error(`${this.provider} session is not initialized`);
-    }
   }
 
   async startTurn(
@@ -2741,7 +2722,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       terminalCommand.shell === false
         ? [this.launchEnv, env, createStringCommandShellEnvOverlay()]
         : [this.launchEnv, env];
-    const child = spawnProviderChild(this.child, terminalCommand.command, terminalCommand.args, {
+    const child = spawnProcess(terminalCommand.command, terminalCommand.args, {
       cwd: params.cwd ?? this.config.cwd,
       ...createProviderEnvSpec({
         runtimeSettings: this.runtimeSettings,
@@ -2844,20 +2825,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     const command = prefix.command;
     const args = [...prefix.args, ...this.defaultCommand.slice(1)];
-    const cwd = await this.resolveProcessCwd();
-    const owner = this.agentId
-      ? { kind: "agent" as const, id: this.agentId }
-      : { kind: "daemon-operation" as const, id: `provider:${this.provider}:session` };
-    const child = await withProviderAdmissionOwner(owner, () =>
-      spawnProviderProcess(command, args, {
-        cwd,
-        ...createProviderEnvSpec({
-          runtimeSettings: this.runtimeSettings,
-          overlays: [this.launchEnv],
-        }),
-        stdio: ["pipe", "pipe", "pipe"],
+    const child = spawnProcess(command, args, {
+      cwd: await this.resolveProcessCwd(),
+      ...createProviderEnvSpec({
+        runtimeSettings: this.runtimeSettings,
+        overlays: [this.launchEnv],
       }),
-    );
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     assertChildWithPipes(child);
 
     const stderrChunks: string[] = [];

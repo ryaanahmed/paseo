@@ -34,24 +34,6 @@ Paseo uses **file-based JSON persistence** instead of a traditional database. Al
 
 All server-side stores live under `$PASEO_HOME` (defaults to `~/.paseo`).
 
-### Provider admission ownership
-
-`runtime/provider-admissions` records a daemon-owned admission intent before the helper
-sees its request ID. It is independent of agent display records, executions and queued
-prompts: a metadata load can request a runtime without creating an execution or message.
-Deleting an agent must preserve an unresolved admission obligation.
-
-The journal survives failed withdrawal and daemon restart. Restart reconciles exact IDs
-through the bound helper; it never repeats the old launch or prompt. A process exit only
-triggers reconciliation. The helper's physical-custody protocol decides release, including
-when a wrapper exits before its children. Logical worker permits have separate ownership
-from physical-runtime reservations.
-
-Installation and rollback must retain this store. Before selecting a daemon that predates
-the journal, stop the current daemon, settle its obligations through the candidate's
-supported journal command while the bound helper is still installed, and require an
-offline clear result. Restoring old executables cannot settle new durable requests.
-
 ## Store Surface Rules
 
 Store APIs own persistence atomicity and should not make services coordinate raw reads and writes. A good store method maps cleanly to one SQL statement or one SQL transaction, even when the current implementation is JSON files. If a caller needs a queue, lock, read-merge-write loop, or uniqueness race workaround, that behavior belongs behind the store surface.

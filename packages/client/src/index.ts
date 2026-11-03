@@ -429,8 +429,6 @@ export interface PaseoAgentActions {
   ): ReturnType<DaemonClient["sendPeerMessage"]>;
   /** False until connected to a host that supports conditional idle disposal. */
   supportsRuntimeRetirement(): boolean;
-  /** True only when this daemon requires physical provider admission. */
-  supportsRequiredHostAdmission(): boolean;
   list(options: PaseoAgentListOptions & { subscribe: {} }): Promise<
     PaseoAgentListResult & {
       subscriptionId: string;
@@ -825,8 +823,6 @@ export function createPaseoApi(
       peerSend: (input) => daemonClient.sendPeerMessage(input),
       supportsRuntimeRetirement: () =>
         daemonClient.getLastServerInfoMessage()?.features?.agentRuntimeRetirement === true,
-      supportsRequiredHostAdmission: () =>
-        daemonClient.getLastServerInfoMessage()?.features?.requiredHostAdmission === true,
       list: listAgents,
       ref: (agent) => createAgentHandle(agent),
       create: (options) => createAgent(options),

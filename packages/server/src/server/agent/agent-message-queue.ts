@@ -30,24 +30,12 @@ export type QueuedAgentMessage = Omit<z.infer<typeof recordSchema>, "prompt" | "
   options: AgentRunOptions;
 };
 
-// waiting: runtime preparation continues in the background and reconciles when done.
-// failed: the provider definitively did not start; the record is retained until an
-// explicit same-ID retry.
-export type QueuedMessagePreparation =
-  | { status: "ready" }
-  | { status: "waiting" }
-  | { status: "failed"; errorCode: string };
-
 export interface AgentMessageQueuePorts {
   onState?(record: QueuedAgentMessage): void;
   recipient(agentId: string): Promise<"idle" | "busy" | "unavailable">;
   execution(agentId: string, clientMessageId: string): Promise<AgentExecution | null>;
-  // Preparation cannot submit a prompt. Its durable record remains pending even on restart.
-  prepare?(record: QueuedAgentMessage): Promise<QueuedMessagePreparation>;
   // Admission must synchronously reserve the recipient after its last busy/archive check.
-  dispatch(
-    record: QueuedAgentMessage,
-  ): Promise<"started" | "busy" | "unavailable" | "admission_blocked">;
+  dispatch(record: QueuedAgentMessage): Promise<"started" | "busy" | "unavailable">;
 }
 
 /** Durable FIFO admission. Uncertain submissions block their recipient rather than replaying. */
@@ -109,14 +97,6 @@ export class AgentMessageQueue {
           }) !== canonicalJSON(content)
         ) {
           throw new Error("agent_message_conflict");
-        }
-        // Resubmitting the same message is the explicit retry for an admission
-        // that definitively never started a provider.
-        if (existing.state === "blocked" && existing.errorCode?.startsWith("provider_admission_")) {
-          if ((await this.ports.recipient(input.agentId)) === "unavailable")
-            throw new Error("agent_archived");
-          if (await this.ports.execution(input.agentId, existing.clientMessageId)) return;
-          await this.save({ ...existing, state: "pending", errorCode: undefined });
         }
         return;
       }
@@ -208,17 +188,7 @@ export class AgentMessageQueue {
         );
         return;
       }
-      const preparation = this.ports.prepare
-        ? await this.ports.prepare(record)
-        : ({ status: "ready" } as const);
-      if (preparation.status === "waiting") return;
-      if (preparation.status === "failed") {
-        await this.exclusive(() =>
-          this.save({ ...record, state: "blocked", errorCode: preparation.errorCode }),
-        );
-        return;
-      }
-      record = { ...record, state: "dispatching", errorCode: undefined };
+      record = { ...record, state: "dispatching" };
       await this.exclusive(() => this.save(record));
       if (this.stopped) {
         await this.exclusive(() => this.save({ ...record, state: "pending" }));
@@ -230,12 +200,8 @@ export class AgentMessageQueue {
           await this.exclusive(() =>
             this.save({
               ...record,
-              state: admission === "unavailable" ? "blocked" : "pending",
-              errorCode: {
-                admission_blocked: "provider_admission_blocked",
-                busy: "recipient_busy",
-                unavailable: "recipient_unavailable",
-              }[admission],
+              state: admission === "busy" ? "pending" : "blocked",
+              errorCode: admission === "busy" ? "recipient_busy" : "recipient_unavailable",
             }),
           );
         }

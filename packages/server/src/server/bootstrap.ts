@@ -1,11 +1,3 @@
-import { admissionOwnerConfig, providerAdmissionOwner } from "./agent/provider-admission-owner.js";
-import {
-  initializeProviderAdmissionJournal,
-  finalizeProviderAdmissions,
-  providerAdmissionConfig,
-  reconcileProviderAdmissions,
-  stopProviderAdmissions,
-} from "./agent/provider-admission.js";
 import { GobstopperContextManager } from "./agent/gobstopper-context.js";
 import { AgentExecutionStore } from "./agent/agent-execution-store.js";
 import type { PluginRegistries } from "@getpaseo/protocol/plugin-registry";
@@ -13,7 +5,7 @@ import { describeHookWorkspace } from "./plugins/lifecycle/index.js";
 import express from "express";
 import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
 import { constants, existsSync, unlinkSync } from "fs";
-import { open, rm, stat, mkdir } from "fs/promises";
+import { open, rm, stat } from "fs/promises";
 import { randomUUID } from "node:crypto";
 import { getHostName } from "./host-name.js";
 import path from "node:path";
@@ -589,23 +581,6 @@ function createInitialMutableDaemonConfig(config: PaseoDaemonConfig): MutableDae
   return initialConfig;
 }
 
-async function startProviderAdmission(logger: Logger, executionRoot: string): Promise<void> {
-  // Register custody before any provider discovery can open a runtime. Failed
-  // coverage closes new launches while the daemon keeps cleanup/status available.
-  try {
-    const admission = providerAdmissionConfig();
-    if (admission) {
-      await mkdir(executionRoot, { recursive: true, mode: 0o700 });
-      await providerAdmissionOwner.start(admissionOwnerConfig(admission, executionRoot));
-    }
-  } catch (error) {
-    logger.error(
-      { err: error },
-      "Provider launches remain blocked: required admission owner unavailable",
-    );
-  }
-}
-
 export async function createPaseoDaemon(
   config: PaseoDaemonConfig,
   rootLogger: Logger,
@@ -613,16 +588,6 @@ export async function createPaseoDaemon(
 ): Promise<PaseoDaemon> {
   configureGitProcessPolicy(config.git ?? resolveGitProcessPolicy({ env: process.env }));
   const logger = rootLogger.child({ module: "bootstrap" });
-  // Load the independent admission obligations before discovery can launch a
-  // provider, including when admission was disabled in the new configuration.
-  await initializeProviderAdmissionJournal({
-    paseoHome: config.paseoHome,
-    executionRoot: path.resolve(config.paseoHome, "runtime", "agent-executions"),
-  });
-  await startProviderAdmission(
-    logger,
-    path.resolve(config.paseoHome, "runtime", "agent-executions"),
-  );
   const obsoleteTimelineDirectory = path.join(config.paseoHome, "agent-timelines");
   await rm(obsoleteTimelineDirectory, { recursive: true, force: true }).catch((error) => {
     logger.warn(
@@ -1865,36 +1830,21 @@ export async function createPaseoDaemon(
       scriptHealthMonitor.start();
       await agentManager.startAgentMessageQueue();
     } catch (error) {
-      await stopProviderAdmissions().catch((cleanupError) =>
-        logger.error({ err: cleanupError }, "Admission cleanup remains unresolved"),
-      );
       localCredential = null;
       await deleteLocalCredential(config.paseoHome);
       unsubscribePluginProviders();
       await pluginRuntime.stopAllPlugins().catch(() => undefined);
       await serviceProxy.stopStandalone().catch(() => undefined);
       await agentProviderRuntime.shutdown().catch(() => undefined);
-      await reconcileProviderAdmissions().catch((cleanupError) =>
-        logger.error({ err: cleanupError }, "Admission cleanup remains unresolved"),
-      );
-      providerAdmissionOwner.stop();
       if (mainStarted) {
         httpServer.closeAllConnections();
         await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       }
-      await finalizeProviderAdmissions().catch((cleanupError) =>
-        logger.error({ err: cleanupError }, "Admission obligations remain after failed startup"),
-      );
       throw error;
     }
   };
 
   const stop = async () => {
-    // Fence new tickets before any shutdown await. Keep the helper owner alive
-    // until sessions close and exact-ID settlement has had its final attempt.
-    const admissionCleanup = stopProviderAdmissions().catch((error) =>
-      logger.error({ err: error }, "Admission cleanup remains unresolved"),
-    );
     localCredential = null;
     await deleteLocalCredential(config.paseoHome);
     // Stop tracking plugin provider registrations before anything tears plugins
@@ -1918,11 +1868,6 @@ export async function createPaseoDaemon(
     detachAgentStoragePersistence();
     await agentStorage.flush().catch(() => undefined);
     await agentProviderRuntime.shutdown();
-    await admissionCleanup;
-    await reconcileProviderAdmissions().catch((error) =>
-      logger.error({ err: error }, "Admission cleanup remains unresolved"),
-    );
-    providerAdmissionOwner.stop();
     await pluginRuntime.stopAllPlugins();
     terminalManager.killAll();
     await speechService.stop();
@@ -1947,9 +1892,6 @@ export async function createPaseoDaemon(
     if (listenTarget.type === "socket" && existsSync(listenTarget.path)) {
       unlinkSync(listenTarget.path);
     }
-    await finalizeProviderAdmissions().catch((error) =>
-      logger.error({ err: error }, "Admission obligations remain after shutdown"),
-    );
   };
 
   return {

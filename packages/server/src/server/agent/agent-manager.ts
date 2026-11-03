@@ -1,16 +1,3 @@
-import {
-  defaultProviderAdmissionWaitPolicy,
-  formatWait,
-  ProviderAdmissionBlocked,
-  providerAdmissionConfig,
-  permitNewProviderWorker,
-  recordProviderExecution,
-  reconcileProviderAdmissions,
-  withProviderAdmissionOwner,
-  withProviderAdmissionWait,
-  type ProviderAdmissionHold,
-  type ProviderAdmissionWaitPolicy,
-} from "./provider-admission.js";
 import { GobstopperContextManager, stripGobstopperScope } from "./gobstopper-context.js";
 import { projectTimelineRows } from "./timeline-projection.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -26,7 +13,6 @@ import {
   AgentMessageQueue,
   type AgentMessageMetadata,
   type QueuedAgentMessage,
-  type QueuedMessagePreparation,
 } from "./agent-message-queue.js";
 import { ensureUnarchivedAgentLoaded } from "./agent-loading.js";
 import { sendPromptToAgent, setupFinishNotification } from "./agent-prompt.js";
@@ -373,8 +359,6 @@ export interface AgentManagerOptions {
   appendSystemPrompt?: string;
   agentStreamCoalesceWindowMs?: number;
   rescueTimeouts?: AgentManagerRescueTimeouts;
-  /** Retry cadence, bound and clock for launches held by required host admission. */
-  providerAdmissionWaitPolicy?: Partial<ProviderAdmissionWaitPolicy>;
   beforeSteerUnavailableFallback?: (input: {
     agentId: string;
     expectedTurnId: string;
@@ -797,12 +781,7 @@ export class AgentManager {
   private messageQueueTimer?: ReturnType<typeof setInterval>;
   private readonly activeExecutions = new Map<
     string,
-    {
-      executionId: string;
-      turnId: string | null;
-      session: AgentSession;
-      physicalRuntimeId?: string | null;
-    }
+    { executionId: string; turnId: string | null; session: AgentSession }
   >();
   private readonly subscribers = new Set<SubscriptionRecord>();
   private readonly idFactory: () => string;
@@ -836,16 +815,6 @@ export class AgentManager {
   private onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
-  private readonly providerAdmissionWaitPolicy: ProviderAdmissionWaitPolicy;
-  // Abort handles for launches currently waiting on host admission, by owning agent.
-  private readonly providerAdmissionWaits = new Map<string, Set<AbortController>>();
-  // Wait notices for an agent that was not resident yet; written once it registers.
-  private readonly deferredAdmissionNotices = new Map<string, AgentTimelineItem[]>();
-  // Background runtime preparation for queued messages, by recipient.
-  private readonly queuedMessagePreparations = new Map<
-    string,
-    { result: QueuedMessagePreparation | { status: "error"; error: unknown } | null }
-  >();
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
   private acceptingAgentRegistrations = true;
 
@@ -869,10 +838,6 @@ export class AgentManager {
         options.rescueTimeouts?.reloadSessionCloseMs ?? RELOAD_SESSION_CLOSE_TIMEOUT_MS,
       interruptSessionMs:
         options.rescueTimeouts?.interruptSessionMs ?? INTERRUPT_SESSION_TIMEOUT_MS,
-    };
-    this.providerAdmissionWaitPolicy = {
-      ...defaultProviderAdmissionWaitPolicy,
-      ...options.providerAdmissionWaitPolicy,
     };
     this.beforeSteerUnavailableFallback = options.beforeSteerUnavailableFallback;
     this.agentStreamCoalescer = new AgentStreamCoalescer({
@@ -898,7 +863,6 @@ export class AgentManager {
       recipient: (agentId) => this.queuedMessageRecipient(agentId),
       execution: (agentId, clientMessageId) =>
         this.getExecution(agentId, { kind: "submission", clientMessageId }),
-      prepare: (message) => this.prepareQueuedMessage(message),
       dispatch: (message) => this.dispatchQueuedMessage(message),
       onState: (message) => {
         if (message.state === "unknown" || message.state === "blocked") {
@@ -964,225 +928,12 @@ export class AgentManager {
       : "idle";
   }
 
-  private async prepareQueuedMessage(
-    message: QueuedAgentMessage,
-  ): Promise<QueuedMessagePreparation> {
-    if (!providerAdmissionConfig()) {
-      await this.prepareQueuedRecipientRuntime(message.agentId);
-      return { status: "ready" };
-    }
-    // A held admission can wait for minutes. Preparation runs beside the queue so
-    // one waiting recipient never stalls delivery to the others.
-    const preparation = this.queuedMessagePreparations.get(message.agentId);
-    if (!preparation) {
-      this.startQueuedMessagePreparation(message.agentId);
-      return { status: "waiting" };
-    }
-    const result = preparation.result;
-    if (!result) return { status: "waiting" };
-    this.queuedMessagePreparations.delete(message.agentId);
-    if (result.status === "error") throw result.error;
-    if (result.status === "failed") {
-      await this.notifyQueuedMessageAdmissionFailure(message, result.errorCode);
-    }
-    return result;
-  }
-
-  private async notifyQueuedMessageAdmissionFailure(
-    message: QueuedAgentMessage,
-    errorCode: string,
-  ): Promise<void> {
-    const callerAgentId = message.metadata.notifyOnFinish?.callerAgentId;
-    if (!callerAgentId) return;
-    try {
-      await sendPromptToAgent({
-        agentManager: this,
-        agentStorage: this.registry!,
-        agentId: callerAgentId,
-        source: { kind: "agent-notification", agentId: message.agentId, event: "errored" },
-        messageId: `queued-admission-failure:${message.agentId}:${message.clientMessageId}`,
-        prompt: [
-          "A queued agent message was not delivered because its provider launch did not receive host admission. The provider never started and the message is retained. Resubmit the same message ID to retry it explicitly; later messages to this agent wait behind it.",
-          JSON.stringify({
-            agentId: message.agentId,
-            clientMessageId: message.clientMessageId,
-            errorCode,
-          }),
-        ].join("\n\n"),
-        unarchive: false,
-        logger: this.logger,
-      });
-    } catch (notificationError) {
-      this.logger.error(
-        {
-          err: notificationError,
-          agentId: message.agentId,
-          clientMessageId: message.clientMessageId,
-        },
-        "Failed to deliver host admission failure notification",
-      );
-    }
-  }
-
-  private startQueuedMessagePreparation(agentId: string): void {
-    const preparation: {
-      result: QueuedMessagePreparation | { status: "error"; error: unknown } | null;
-    } = { result: null };
-    this.queuedMessagePreparations.set(agentId, preparation);
-    void (async () => {
-      try {
-        await this.prepareQueuedRecipientRuntime(agentId);
-        preparation.result ??= { status: "ready" };
-      } catch (error) {
-        preparation.result ??=
-          error instanceof ProviderAdmissionBlocked
-            ? { status: "failed", errorCode: `provider_admission_${error.kind}` }
-            : { status: "error", error };
-      } finally {
-        this.reconcileAgentMessages();
-      }
-    })();
-  }
-
-  private async prepareQueuedRecipientRuntime(agentId: string): Promise<void> {
-    await ensureUnarchivedAgentLoaded(agentId, {
-      agentManager: this,
-      agentStorage: this.registry!,
-      logger: this.logger,
-    });
-    // The lifecycle lane is held across the wait. Close, archive and shutdown
-    // abort the wait before they queue behind it.
-    await this.runWithProviderAdmissionWait(agentId, () =>
-      this.runLifecycleMutation(agentId, async () => {
-        const agent = this.requireSessionAgent(agentId);
-        if (agent.session.prepareRuntime) await agent.session.prepareRuntime();
-        else if (providerAdmissionConfig()) {
-          throw new ProviderAdmissionBlocked("provider runtime preparation is not covered");
-        }
-      }),
-    );
-  }
-
-  // Runs one launch operation for an agent with a retained, cancellable admission
-  // wait. Without required admission the operation runs unchanged, with no added
-  // promise turns before it settles.
-  private runWithProviderAdmissionWait<T>(
-    agentId: string,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    return withProviderAdmissionOwner({ kind: "agent", id: agentId }, () => {
-      if (!providerAdmissionConfig()) return operation();
-      return this.runInProviderAdmissionWaitScope(agentId, operation);
-    });
-  }
-
-  private async runInProviderAdmissionWaitScope<T>(
-    agentId: string,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    const controller = new AbortController();
-    const waits = this.providerAdmissionWaits.get(agentId) ?? new Set<AbortController>();
-    waits.add(controller);
-    this.providerAdmissionWaits.set(agentId, waits);
-    const policy = this.providerAdmissionWaitPolicy;
-    try {
-      return await withProviderAdmissionWait(
-        {
-          signal: controller.signal,
-          policy,
-          onHeld: (hold) => this.reportProviderAdmissionHeld(agentId, hold),
-          onAdmitted: (hold) => this.reportProviderAdmissionGranted(agentId, hold),
-        },
-        operation,
-      );
-    } catch (error) {
-      if (error instanceof ProviderAdmissionBlocked) {
-        this.logger.warn(
-          { agentId, kind: error.kind, reasonCode: error.reasonCode, waitedMs: error.waitedMs },
-          "Provider launch did not receive host admission",
-        );
-        this.reportProviderAdmissionNotice(agentId, {
-          type: "notification",
-          level: error.kind === "canceled" ? "warning" : "error",
-          message: error.message,
-        });
-      }
-      // A launch that never produced a resident agent has no timeline; its caller
-      // receives the error instead.
-      if (!this.agents.has(agentId)) this.deferredAdmissionNotices.delete(agentId);
-      throw error;
-    } finally {
-      waits.delete(controller);
-      if (waits.size === 0 && this.providerAdmissionWaits.get(agentId) === waits) {
-        this.providerAdmissionWaits.delete(agentId);
-      }
-    }
-  }
-
-  // Lifecycle actions abort a waiting launch before taking the lifecycle lane, so
-  // they never queue behind a long admission wait. A queued message whose
-  // preparation was overtaken stays retained instead of reaching a closed agent.
-  private cancelProviderAdmissionWaits(agentId: string, reason: string): void {
-    for (const controller of this.providerAdmissionWaits.get(agentId) ?? []) {
-      controller.abort(reason);
-    }
-    const preparation = this.queuedMessagePreparations.get(agentId);
-    if (preparation && preparation.result?.status !== "error") {
-      preparation.result = { status: "failed", errorCode: "provider_admission_canceled" };
-    }
-  }
-
-  private reportProviderAdmissionHeld(agentId: string, hold: ProviderAdmissionHold): void {
-    const policy = this.providerAdmissionWaitPolicy;
-    this.logger.warn(
-      { agentId, requestId: hold.requestId, reasonCode: hold.reasonCode, waitedMs: hold.waitedMs },
-      "Provider launch is waiting for host admission",
-    );
-    this.reportProviderAdmissionNotice(agentId, {
-      type: "notification",
-      level: "warning",
-      message: `Waiting for host admission to launch the provider (${hold.reasonCode}): ${hold.reason}. Retrying every ${formatWait(policy.retryIntervalMs)} for up to ${formatWait(policy.timeoutMs)}; close or archive the agent to cancel.`,
-    });
-  }
-
-  private reportProviderAdmissionGranted(agentId: string, hold: ProviderAdmissionHold): void {
-    this.logger.info(
-      { agentId, requestId: hold.requestId, reasonCode: hold.reasonCode, waitedMs: hold.waitedMs },
-      "Provider launch received host admission after waiting",
-    );
-    this.reportProviderAdmissionNotice(agentId, {
-      type: "notification",
-      level: "info",
-      message: `Host admission granted after waiting ${formatWait(hold.waitedMs)} (${hold.reasonCode}).`,
-    });
-  }
-
-  private reportProviderAdmissionNotice(agentId: string, item: AgentTimelineItem): void {
-    if (!this.agents.has(agentId)) {
-      const deferred = this.deferredAdmissionNotices.get(agentId) ?? [];
-      deferred.push(item);
-      this.deferredAdmissionNotices.set(agentId, deferred);
-      return;
-    }
-    void this.appendTimelineItem(agentId, item).catch((error) => {
-      this.logger.error({ err: error, agentId }, "Failed to record host admission notice");
-    });
-  }
-
-  private async flushDeferredAdmissionNotices(agentId: string): Promise<void> {
-    const deferred = this.deferredAdmissionNotices.get(agentId);
-    if (!deferred) return;
-    this.deferredAdmissionNotices.delete(agentId);
-    for (const item of deferred) await this.appendTimelineItem(agentId, item);
-  }
-
   private async dispatchQueuedMessage(
     message: QueuedAgentMessage,
-  ): Promise<"started" | "busy" | "unavailable" | "admission_blocked"> {
+  ): Promise<"started" | "busy" | "unavailable"> {
     try {
       return await this.dispatchQueuedMessageInner(message);
     } catch (error) {
-      if (error instanceof ProviderAdmissionBlocked) return "admission_blocked";
       await this.notifyQueuedMessageStartupFailure(message, error);
       throw error;
     }
@@ -1235,7 +986,7 @@ export class AgentManager {
 
   private async dispatchQueuedMessageInner(
     message: QueuedAgentMessage,
-  ): Promise<"started" | "busy" | "unavailable" | "admission_blocked"> {
+  ): Promise<"started" | "busy" | "unavailable"> {
     if (!this.acceptingAgentRegistrations) return "busy";
     if ((await this.queuedMessageRecipient(message.agentId)) === "unavailable")
       return "unavailable";
@@ -1380,9 +1131,6 @@ export class AgentManager {
 
   prepareForShutdown(): void {
     this.acceptingAgentRegistrations = false;
-    for (const agentId of this.providerAdmissionWaits.keys()) {
-      this.cancelProviderAdmissionWaits(agentId, "daemon is shutting down");
-    }
     if (this.messageQueueTimer) clearInterval(this.messageQueueTimer);
     this.messageQueue?.stop();
   }
@@ -1553,16 +1301,12 @@ export class AgentManager {
       providerEntries.map(async ([provider, client]) => {
         try {
           const sessions = await withTimeout(
-            withProviderAdmissionOwner(
-              { kind: "daemon-operation", id: `provider:${provider}:import-list` },
-              () =>
-                client.listImportableSessions!({
-                  limit: options?.limit,
-                  query: options?.query,
-                  scanLimit: options?.scanLimit,
-                  cwd: options?.cwd,
-                }),
-            ),
+            client.listImportableSessions!({
+              limit: options?.limit,
+              query: options?.query,
+              scanLimit: options?.scanLimit,
+              cwd: options?.cwd,
+            }),
             IMPORTABLE_SESSION_LIST_TIMEOUT_MS,
             `Timed out listing importable sessions for provider '${provider}' after ${IMPORTABLE_SESSION_LIST_TIMEOUT_MS}ms`,
           );
@@ -1611,13 +1355,6 @@ export class AgentManager {
     return true;
   }
 
-  private checkProviderAvailable(client: AgentClient): Promise<boolean> {
-    return withProviderAdmissionOwner(
-      { kind: "daemon-operation", id: `provider:${client.provider}:availability` },
-      () => client.isAvailable(),
-    );
-  }
-
   async listProviderAvailability(): Promise<ProviderAvailability[]> {
     return Promise.all(
       Array.from(this.clients.keys()).map((provider) => this.getProviderAvailability(provider)),
@@ -1635,7 +1372,7 @@ export class AgentManager {
     }
 
     try {
-      const available = await this.checkProviderAvailable(client);
+      const available = await client.isAvailable();
       return {
         provider,
         available,
@@ -1653,19 +1390,12 @@ export class AgentManager {
   }
 
   async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
-    return withProviderAdmissionOwner(
-      { kind: "daemon-operation", id: `provider:${config.provider}:draft-commands` },
-      () => this.listDraftCommandsOwned(config),
-    );
-  }
-
-  private async listDraftCommandsOwned(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
     const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model) {
       return [];
     }
-    const available = await this.checkProviderAvailable(client);
+    const available = await client.isAvailable();
     if (!available) {
       throw new Error(
         `Provider '${normalizedConfig.provider}' is not available. Please ensure the CLI is installed.`,
@@ -1697,19 +1427,12 @@ export class AgentManager {
   }
 
   async listDraftFeatures(config: AgentSessionConfig): Promise<AgentFeature[]> {
-    return withProviderAdmissionOwner(
-      { kind: "daemon-operation", id: `provider:${config.provider}:draft-features` },
-      () => this.listDraftFeaturesOwned(config),
-    );
-  }
-
-  private async listDraftFeaturesOwned(config: AgentSessionConfig): Promise<AgentFeature[]> {
     const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model && !client.listFeatures) {
       return [];
     }
-    const available = await this.checkProviderAvailable(client);
+    const available = await client.isAvailable();
     if (!available) {
       throw new Error(
         `Provider '${normalizedConfig.provider}' is not available. Please ensure the CLI is installed.`,
@@ -1828,8 +1551,6 @@ export class AgentManager {
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(agentId ?? this.idFactory(), "createAgent");
-    this.deferredAdmissionNotices.delete(resolvedAgentId);
-    await this.runWithProviderAdmissionWait(resolvedAgentId, () => permitNewProviderWorker());
     if (this.pluginLifecycle && !config.internal) {
       const request = await this.pluginLifecycle.before("agent.create", {
         config,
@@ -1865,10 +1586,8 @@ export class AgentManager {
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(options);
-    const session = await this.runWithProviderAdmissionWait(resolvedAgentId, () =>
-      client.createSession(providerLaunchConfig, launchContext, createOptions),
-    );
-    await this.requireExternalMcpSupport({ session, storedConfig, agentId: resolvedAgentId });
+    const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
+    await this.requireExternalMcpSupport(session, storedConfig);
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       labels: options.labels,
       initialTitle: options.initialTitle,
@@ -1876,7 +1595,6 @@ export class AgentManager {
       owner: options.owner,
       historyPrimed: true,
     });
-    await this.flushDeferredAdmissionNotices(resolvedAgentId);
     if (!agent.internal) {
       this.pluginLifecycle?.emit("agent.created", {
         agent: describeHookAgent({ ...agent, title: agent.config.title }),
@@ -1966,10 +1684,6 @@ export class AgentManager {
     // settled before the config is prepared, because a history load reads an archived
     // agent whose working directory may be gone.
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
-    this.deferredAdmissionNotices.delete(resolvedAgentId);
-    if (!record) {
-      await this.runWithProviderAdmissionWait(resolvedAgentId, () => permitNewProviderWorker());
-    }
     // Durable launch metadata cannot be changed by resume overrides.
     if (record) mergedConfig.role = record.config?.role;
     if (record?.config?.contextPolicy) {
@@ -1987,7 +1701,7 @@ export class AgentManager {
       { purpose },
     );
     const client = this.requireClient(handle.provider);
-    const available = await this.checkProviderAvailable(client);
+    const available = await client.isAvailable();
     if (!available) {
       throw new Error(
         `Provider '${handle.provider}' is not available. Please ensure the CLI is installed.`,
@@ -2007,20 +1721,18 @@ export class AgentManager {
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const session = await this.runWithProviderAdmissionWait(resolvedAgentId, () =>
-      client.resumeSession(handle, providerLaunchConfig, launchContext, currentResumeOptions),
+    const session = await client.resumeSession(
+      handle,
+      providerLaunchConfig,
+      launchContext,
+      currentResumeOptions,
     );
-    await this.requireExternalMcpSupport({ session, storedConfig, agentId: resolvedAgentId });
-    const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
+    await this.requireExternalMcpSupport(session, storedConfig);
+    return this.registerSession(session, storedConfig, resolvedAgentId, {
       ...options,
       persistence: handle,
       restoring: true,
     });
-    // Unprimed history is replayed by the caller's hydration; wait notices follow it.
-    if (this.agents.get(resolvedAgentId)?.historyPrimed) {
-      await this.flushDeferredAdmissionNotices(resolvedAgentId);
-    }
-    return agent;
   }
 
   importProviderSession(input: {
@@ -2055,7 +1767,6 @@ export class AgentManager {
   }): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(this.idFactory(), "importProviderSession");
-    await this.runWithProviderAdmissionWait(resolvedAgentId, () => permitNewProviderWorker());
     this.requireEnabledProvider(input.provider);
 
     const client = await this.requireAvailableClient({ provider: input.provider });
@@ -2080,15 +1791,12 @@ export class AgentManager {
       { reason: "import", purpose: "interactive", workspaceId: input.workspaceId },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const importSession = client.importSession.bind(client);
-    const imported = await this.runWithProviderAdmissionWait(resolvedAgentId, () =>
-      importSession(
-        {
-          providerHandleId: input.providerHandleId,
-          cwd: input.cwd,
-        },
-        { config: providerLaunchConfig, storedConfig, launchContext },
-      ),
+    const imported = await client.importSession(
+      {
+        providerHandleId: input.providerHandleId,
+        cwd: input.cwd,
+      },
+      { config: providerLaunchConfig, storedConfig, launchContext },
     );
     let handedToRegistration = false;
     try {
@@ -2116,7 +1824,7 @@ export class AgentManager {
       return agent;
     } finally {
       if (!handedToRegistration) {
-        await this.closeUnregisteredSession(imported.session, resolvedAgentId);
+        await this.closeUnregisteredSession(imported.session);
       }
     }
   }
@@ -2202,12 +1910,10 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
-      session = await this.runWithProviderAdmissionWait(agentId, () =>
-        handle
-          ? client.resumeSession(handle, providerLaunchConfig, launchContext)
-          : client.createSession(providerLaunchConfig, launchContext),
-      );
-      await this.requireExternalMcpSupport({ session, storedConfig, agentId });
+      session = handle
+        ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
+        : await client.createSession(providerLaunchConfig, launchContext);
+      await this.requireExternalMcpSupport(session, storedConfig);
       this.assertAcceptingAgentRegistrations();
 
       if (rehydrateFromDisk) {
@@ -2251,7 +1957,7 @@ export class AgentManager {
           this.paseoToolPolicies.delete(agentId);
         }
         if (session) {
-          await this.closeUnregisteredSession(session, agentId);
+          await this.closeUnregisteredSession(session);
         }
       }
     }
@@ -2278,7 +1984,6 @@ export class AgentManager {
     if (result === "timed_out") {
       throw new Error("Timed out closing previous session during refresh");
     }
-    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
   }
 
   private async waitWithTimeout(options: TimeoutOptions): Promise<TimeoutResult> {
@@ -2527,7 +2232,6 @@ export class AgentManager {
   }
 
   closeAgent(agentId: string): Promise<void> {
-    this.cancelProviderAdmissionWaits(agentId, "agent closed");
     const existing = this.inFlightAgentCloses.get(agentId);
     if (existing) {
       return existing;
@@ -2536,7 +2240,6 @@ export class AgentManager {
     const close = this.runLifecycleMutation(agentId, async () => {
       // A preceding reload or archive may already have closed the durable agent.
       if (this.agents.has(agentId)) await this.closeAgentRuntime(agentId);
-      else await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     });
     this.inFlightAgentCloses.set(agentId, close);
     const clearClose = () => {
@@ -2566,9 +2269,6 @@ export class AgentManager {
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
     await agent.session.close();
-    // Session close requests settlement; only the helper can prove that its
-    // physical custody is released. Keep the journal fence on any refusal.
-    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     if (this.executionStore) {
       await this.drainSessionEvents(agentId);
       await this.markExecutionUnknown(agentId, "session_closed_without_outcome");
@@ -2614,7 +2314,6 @@ export class AgentManager {
   }
 
   async archiveAgent(agentId: string): Promise<{ archivedAt: string }> {
-    this.cancelProviderAdmissionWaits(agentId, "agent archived");
     return this.runLifecycleMutation(agentId, () => this.archiveAgentUnlocked(agentId));
   }
 
@@ -2687,7 +2386,6 @@ export class AgentManager {
       if (!child || child.archivedAt || child.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId) {
         continue;
       }
-      this.cancelProviderAdmissionWaits(child.id, "parent agent archived");
       await this.runLifecycleMutation(child.id, async () => {
         const currentChild = await registry.get(child.id);
         if (
@@ -2713,7 +2411,6 @@ export class AgentManager {
       if (!child.internal || getParentAgentIdFromLabels(child.labels) !== parentAgentId) {
         continue;
       }
-      this.cancelProviderAdmissionWaits(child.id, "parent agent archived");
       await this.runLifecycleMutation(child.id, async () => {
         const current = this.agents.get(child.id);
         if (!current || getParentAgentIdFromLabels(current.labels) !== parentAgentId) {
@@ -3073,7 +2770,6 @@ export class AgentManager {
   }
 
   async archiveSnapshot(agentId: string, archivedAt: string): Promise<StoredAgentRecord> {
-    this.cancelProviderAdmissionWaits(agentId, "agent archived");
     return this.runLifecycleMutation(agentId, () =>
       this.archiveSnapshotUnlocked(agentId, archivedAt),
     );
@@ -3100,7 +2796,6 @@ export class AgentManager {
       throw new Error(`Agent not found: ${agentId}`);
     }
 
-    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     const nextRecord = await this.persistArchivedRecord(record, { archivedAt });
 
     await this.syncNativeArchiveState(record.provider, record.persistence, "archive");
@@ -3389,31 +3084,6 @@ export class AgentManager {
     return executionStore;
   }
 
-  private async registerExecutionRuntime(
-    agent: ActiveManagedAgent,
-    executionId: string,
-    turnId: string,
-  ): Promise<void> {
-    const execution = this.activeExecutions.get(agent.id);
-    if (execution?.executionId !== executionId) return;
-    execution.turnId = turnId;
-    execution.physicalRuntimeId = agent.session.getPhysicalRuntimeId?.() ?? null;
-    if (!execution.physicalRuntimeId) return;
-    try {
-      await recordProviderExecution(
-        "execution-start",
-        agent.id,
-        executionId,
-        execution.physicalRuntimeId,
-      );
-    } catch (error) {
-      this.logger.error(
-        { err: error, executionId },
-        "Finishing-test eligibility was not registered",
-      );
-    }
-  }
-
   private async startPendingForegroundTurn(params: {
     agent: ActiveManagedAgent;
     agentId: string;
@@ -3435,9 +3105,7 @@ export class AgentManager {
         });
         throw new Error(`Agent ${agentId} run was settled before its turn started`);
       }
-      const result = await this.runWithProviderAdmissionWait(agentId, () =>
-        agent.session.startTurn(prompt, options),
-      );
+      const result = await agent.session.startTurn(prompt, options);
       if (executionStore) {
         const providerSessionId = agent.session.describePersistence()?.sessionId;
         await executionStore.update(agentId, pendingRun.token, {
@@ -3445,7 +3113,8 @@ export class AgentManager {
           turnId: result.turnId,
           ...(providerSessionId ? { providerSessionId } : {}),
         });
-        await this.registerExecutionRuntime(agent, pendingRun.token, result.turnId);
+        const execution = this.activeExecutions.get(agentId);
+        if (execution?.executionId === pendingRun.token) execution.turnId = result.turnId;
       }
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
@@ -4046,7 +3715,6 @@ export class AgentManager {
   }
 
   async cancelAgentRun(agentId: string): Promise<AgentRunCancellationResult> {
-    this.cancelProviderAdmissionWaits(agentId, "agent run canceled");
     return this.runForegroundMutation(agentId, () => this.cancelAgentRunNow(agentId));
   }
 
@@ -4178,7 +3846,6 @@ export class AgentManager {
   ): Promise<void> {
     const agent = this.requireSessionAgent(agentId);
     await this.hydrateTimelineFromLegacyProviderHistory(agent, options);
-    await this.flushDeferredAdmissionNotices(agentId);
   }
 
   async rewind(agentId: string, messageId: string, mode: RewindMode): Promise<void> {
@@ -4240,8 +3907,6 @@ export class AgentManager {
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
-    // Display/history deletion never erases an admission obligation.
-    await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     this.discardRetainedAgentState(agentId);
     await this.deleteCommittedTimeline(agentId);
   }
@@ -4592,7 +4257,7 @@ export class AgentManager {
       return { ...managed };
     } catch (error) {
       if (!registered) {
-        await this.closeUnregisteredSession(session, agentId);
+        await this.closeUnregisteredSession(session);
       }
       throw error;
     }
@@ -4610,31 +4275,25 @@ export class AgentManager {
     }
   }
 
-  private async closeUnregisteredSession(session: AgentSession, agentId: string): Promise<void> {
+  private async closeUnregisteredSession(session: AgentSession): Promise<void> {
     try {
       await session.close();
-      await reconcileProviderAdmissions({ kind: "agent", id: agentId });
     } catch (error) {
       this.logger.warn({ err: error }, "Failed to close unregistered agent session");
     }
   }
 
-  private async requireExternalMcpSupport({
-    session,
-    storedConfig,
-    agentId,
-  }: {
-    session: AgentSession;
-    storedConfig: AgentSessionConfig;
-    agentId: string;
-  }): Promise<void> {
+  private async requireExternalMcpSupport(
+    session: AgentSession,
+    storedConfig: AgentSessionConfig,
+  ): Promise<void> {
     if (
       Object.keys(storedConfig.mcpServers ?? {}).length === 0 ||
       session.capabilities.supportsMcpServers === true
     ) {
       return;
     }
-    await this.closeUnregisteredSession(session, agentId);
+    await this.closeUnregisteredSession(session);
     throw new Error(`Provider '${storedConfig.provider}' does not support MCP servers`);
   }
 
@@ -5324,19 +4983,6 @@ export class AgentManager {
         status: "failed",
         errorCode,
       });
-    }
-    if (execution.physicalRuntimeId) {
-      await recordProviderExecution(
-        "execution-end",
-        agent.id,
-        execution.executionId,
-        execution.physicalRuntimeId,
-      ).catch((error) =>
-        this.logger.error(
-          { err: error, executionId: execution.executionId },
-          "Finishing-test eligibility needs reconciliation",
-        ),
-      );
     }
     this.forgetExecution(agent.id, execution.executionId);
   }
@@ -6457,15 +6103,11 @@ export class AgentManager {
       return undefined;
     }
     try {
-      const catalog = await withProviderAdmissionOwner(
-        { kind: "daemon-operation", id: `provider:${config.provider}:catalog` },
-        () =>
-          client.fetchCatalog({
-            scope: "workspace",
-            cwd: config.cwd,
-            force: false,
-          }),
-      );
+      const catalog = await client.fetchCatalog({
+        scope: "workspace",
+        cwd: config.cwd,
+        force: false,
+      });
       return (catalog.models.find((model) => model.isDefault) ?? catalog.models[0])?.id;
     } catch {
       // Provider may not support model listing — leave model undefined.
@@ -6605,7 +6247,7 @@ export class AgentManager {
 
     let unavailableReason: string | null = null;
     try {
-      const available = await this.checkProviderAvailable(client);
+      const available = await client.isAvailable();
       if (available) {
         return client;
       }

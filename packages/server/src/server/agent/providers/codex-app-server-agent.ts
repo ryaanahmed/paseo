@@ -73,7 +73,7 @@ import {
   probeExecutable,
 } from "../../../executable-resolution/executable-resolution.js";
 import { createPathEquivalenceMatcher } from "../../../utils/path.js";
-import { spawnProviderProcess, withProviderAdmissionOwner } from "../provider-admission.js";
+import { spawnProcess } from "../../../utils/spawn.js";
 import { extractCodexTerminalSessionId, nonEmptyString } from "./tool-call-mapper-utils.js";
 import {
   buildCodexFeatures,
@@ -3581,14 +3581,6 @@ export class CodexAppServerAgentSession implements AgentSession {
       planModeEnabled: this.planModeEnabled,
       planModeAvailable: this.hasPlanCollaborationMode(),
     });
-  }
-
-  getPhysicalRuntimeId(): string | null {
-    return this.client?.getPhysicalRuntimeId() ?? null;
-  }
-
-  async prepareRuntime(): Promise<void> {
-    await this.connect();
   }
 
   async connect(): Promise<void> {
@@ -7249,18 +7241,11 @@ export class CodexAppServerAgentClient implements AgentClient {
       },
       "provider.codex.spawn",
     );
-    // Reconnects can originate outside the async context that created a session.
-    // Bind the trusted launch identity again at the physical process boundary.
-    const owner = options?.agentId
-      ? { kind: "agent" as const, id: options.agentId }
-      : { kind: "daemon-operation" as const, id: "provider:codex:metadata" };
-    const child = await withProviderAdmissionOwner(owner, () =>
-      spawnProviderProcess(launchPrefix.command, args, {
-        detached: process.platform !== "win32",
-        stdio: ["pipe", "pipe", "pipe"],
-        baseEnv: options?.environment ?? buildCodexAppServerEnv(this.runtimeSettings, launchEnv),
-      }),
-    );
+    const child = spawnProcess(launchPrefix.command, args, {
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+      baseEnv: options?.environment ?? buildCodexAppServerEnv(this.runtimeSettings, launchEnv),
+    });
     assertChildWithPipes(child);
     return child;
   }

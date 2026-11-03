@@ -1,4 +1,3 @@
-import { withProviderAdmissionOwner } from "./provider-admission.js";
 import { normalizeAgentModelCatalog } from "@getpaseo/protocol/agent-types";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -1016,23 +1015,19 @@ export class ProviderSnapshotManager {
       const catalog = await runProviderRefreshWithDeadline({
         label: definition.label,
         timeoutMs: this.refreshTimeoutMs,
-        operation: (context) =>
-          withProviderAdmissionOwner(
-            { kind: "daemon-operation", id: `provider:${provider}:catalog` },
-            async () => {
-              const available = await context.runActivity("availability", () =>
-                raceProviderRefreshAbort(
-                  context.signal,
-                  client.isAvailable(context.signal, catalogOptions),
-                ),
-              );
-              if (!available) {
-                return null;
-              }
+        operation: async (context) => {
+          const available = await context.runActivity("availability", () =>
+            raceProviderRefreshAbort(
+              context.signal,
+              client.isAvailable(context.signal, catalogOptions),
+            ),
+          );
+          if (!available) {
+            return null;
+          }
 
-              return await definition.fetchCatalog(catalogOptions, client, context);
-            },
-          ),
+          return await definition.fetchCatalog(catalogOptions, client, context);
+        },
       });
       if (!catalog) {
         setEntry({ ...base, status: "unavailable", enabled: true });
