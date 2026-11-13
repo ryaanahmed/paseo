@@ -95,7 +95,7 @@ test("local peer send queues with a derived reply address and deduplicates by me
   await expect.poll(() => prompts.length, { timeout: 10000 }).toBe(1);
   const envelope = JSON.parse(prompts[0]!) as string;
   expect(envelope).toContain(`source-agent-id="${sender.id}"`);
-  expect(envelope).toContain(`source-agent-server-id="${serverId}"`);
+  expect(envelope).toContain(`source-server-id="${serverId}"`);
   expect(envelope).toContain(`reply-server-id="${serverId}"`);
   expect(envelope).toContain(`reply-agent-id="${sender.id}"`);
   expect(envelope).toContain(`reply-message-id="${input.clientMessageId}"`);
@@ -283,7 +283,7 @@ test("peer-only grants route a queued message and reply, then revoke active auth
   });
   expect(sent).toMatchObject({ serverId: bId, queued: true });
   await expect.poll(() => bPrompts.length, { timeout: 10000 }).toBe(1);
-  expect(bPrompts[0]).toContain(`source-agent-server-id=\\"${aId}\\"`);
+  expect(bPrompts[0]).toContain(`source-server-id=\\"${aId}\\"`);
   expect(bPrompts[0]).toContain(`reply-agent-id=\\"${aAgents.sender.id}\\"`);
 
   const replied = await b.client.sendPeerMessage({
@@ -295,7 +295,7 @@ test("peer-only grants route a queued message and reply, then revoke active auth
   });
   expect(replied).toMatchObject({ serverId: aId, queued: true });
   await expect.poll(() => aPrompts.length, { timeout: 10000 }).toBe(1);
-  expect(aPrompts[0]).toContain(`source-agent-server-id=\\"${bId}\\"`);
+  expect(aPrompts[0]).toContain(`source-server-id=\\"${bId}\\"`);
 
   expect((await b.client.listHostLinks()).grants).toContainEqual({
     id: bGrant.grantId,

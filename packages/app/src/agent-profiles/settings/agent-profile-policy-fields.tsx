@@ -2,7 +2,7 @@ import { useCallback, type ReactElement } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { AgentRoleSchema } from "@getpaseo/protocol/agent-profile";
-import type { FieldControlSize } from "@/components/ui/control-geometry";
+import type { ControlSize } from "@/components/ui/control-geometry";
 import { Field, FormTextInput } from "@/components/ui/form-field";
 import { SelectField, type SelectFieldOption } from "@/components/ui/select-field";
 import { AGENT_ROLES, AGENT_ROLE_DETAILS } from "../roles";
@@ -53,7 +53,7 @@ const contextFields: readonly ContextField[] = [
 interface AgentProfilePolicyFieldsProps {
   model: AgentProfileFormModel;
   state: AgentProfileFormState;
-  size: FieldControlSize;
+  size: ControlSize;
 }
 
 export function AgentProfilePolicyFields({

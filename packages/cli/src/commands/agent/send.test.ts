@@ -477,6 +477,34 @@ it.each([
 
 it("describes queue as the agent default in steering help", () => {
   const command = addSendOptions(new Command("send"));
-  expect(command.helpInformation()).toContain("agent messages queue by default");
+  expect(command.helpInformation().replace(/\s+/g, " ")).toContain(
+    "agent messages queue by default",
+  );
   expect(command.helpInformation()).not.toContain("default for agent messages");
+});
+
+it.each(["interrupt", "steer"] as const)(
+  "forwards the --behavior %s alias to human admission",
+  async (behavior) => {
+    const client = recordingClient();
+    await runSendCommand(
+      "recipient",
+      "hello",
+      { daemonTarget, asUser: true, behavior, wait: false },
+      new Command(),
+    );
+    expect(client.send).toHaveBeenCalledWith(
+      "resolved-recipient",
+      "hello",
+      expect.objectContaining({ activeTurnBehavior: behavior }),
+    );
+  },
+);
+
+it.each(["--interrupt", "--steer", "--queue"])("rejects --behavior combined with %s", (flag) => {
+  const command = addSendOptions(new Command()).exitOverride();
+  command.configureOutput({ writeErr: () => {} });
+  expect(() =>
+    command.parse(["recipient", "hello", "--behavior", "steer", flag], { from: "user" }),
+  ).toThrow();
 });

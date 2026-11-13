@@ -39,6 +39,7 @@ export class PeerMessages {
       permissions: readonly DaemonPermission[];
       sourceId: string;
       originSessionId: string;
+      queuedFinishNotification?: { callerAgentId: string };
     },
   ): Promise<PeerReceipt> {
     const sender = await this.agentStorage.get(msg.senderAgentId);
@@ -64,7 +65,12 @@ export class PeerMessages {
       images: msg.images,
       attachments: msg.attachments,
     };
-    if (msg.serverId === this.serverId) return this.deliver(delivery, this.serverId);
+    if (msg.serverId === this.serverId) {
+      const notification = context.queuedFinishNotification;
+      if (notification && notification.callerAgentId !== sender.id)
+        throw peerFailure("permission_denied", "Finish caller does not match the sending agent");
+      return this.deliver(delivery, this.serverId, notification);
+    }
     return createToolHosts(this.connectedHosts, { ...context, permissions: ["peer.deliver"] }).use(
       msg.serverId,
       async (client) => {
@@ -75,7 +81,11 @@ export class PeerMessages {
     );
   }
 
-  async deliver(msg: PeerDelivery, verifiedOriginServerId: string | null): Promise<PeerReceipt> {
+  async deliver(
+    msg: PeerDelivery,
+    verifiedOriginServerId: string | null,
+    queuedFinishNotification?: { callerAgentId: string },
+  ): Promise<PeerReceipt> {
     if (!verifiedOriginServerId) {
       throw peerFailure("permission_denied", "Peer delivery requires a verified origin route");
     }
@@ -122,6 +132,7 @@ export class PeerMessages {
           activeTurnBehavior,
           sessionMode: msg.sessionMode,
           clearPendingPermissions: false,
+          ...(verifiedOriginServerId === this.serverId ? { queuedFinishNotification } : {}),
           logger: this.logger,
         });
       },

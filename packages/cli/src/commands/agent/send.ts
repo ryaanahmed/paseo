@@ -35,6 +35,7 @@ export const agentSendSchema: OutputSchema<AgentSendResult> = {
 };
 
 export interface AgentSendOptions extends CommandOptions {
+  behavior?: ActiveTurnBehavior;
   wait?: boolean;
   interrupt?: boolean;
   steer?: boolean;
@@ -48,6 +49,7 @@ export interface AgentSendOptions extends CommandOptions {
 }
 
 function resolveDeliveryBehavior(options: AgentSendOptions, asUser: boolean): ActiveTurnBehavior {
+  if (options.behavior) return options.behavior;
   if (options.queue) return "queue";
   if (options.interrupt) return "interrupt";
   if (options.steer) return "steer";
@@ -62,6 +64,11 @@ export function addSendOptions(cmd: Command): Command {
     .option("--prompt <text>", "Provide the message inline as a flag")
     .option("--prompt-file <path>", "Read the message from a UTF-8 text file")
     .option("--image <path>", "Attach image(s) to the message", collectMultiple, [])
+    .addOption(
+      new Option("--behavior <behavior>", "Explicit active-turn behavior")
+        .choices(["interrupt", "steer"])
+        .conflicts(["interrupt", "steer", "queue"]),
+    )
     .option("--server <id>", "Connected destination server ID (defaults to this daemon)")
     .option("--message-id <id>", "Stable peer message ID for an explicit retry or reconciliation")
     .option("--as-user", "Send through the legacy human message path")
