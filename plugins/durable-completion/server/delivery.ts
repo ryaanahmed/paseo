@@ -1,4 +1,3 @@
-import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { CompletionStore } from "./store.js";
 import type { Watch } from "../shared/contracts.js";
@@ -35,6 +34,11 @@ export async function deliverPending(
   }
 }
 
+function hasParentAgent(labels: Record<string, string> | undefined, agentId: string): boolean {
+  const parentAgentId = labels?.["paseo.parent-agent-id"];
+  return typeof parentAgentId === "string" && parentAgentId.trim() === agentId;
+}
+
 async function deliverOne(
   store: CompletionStore,
   paseo: Paseo,
@@ -68,7 +72,7 @@ async function deliverOne(
   }
   if (
     record.requireParentOwnership &&
-    getParentAgentIdFromLabels((await source.refresh())?.agent.labels) !== record.recipientId
+    !hasParentAgent((await source.refresh())?.agent.labels, record.recipientId)
   ) {
     await store.save({ ...ready, state: "blocked", errorCode: "parent_ownership_changed" });
     return;
