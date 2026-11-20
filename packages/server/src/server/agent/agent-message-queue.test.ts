@@ -1,10 +1,16 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { AgentManager } from "./agent-manager.js";
+import { AgentStorage } from "./agent-storage.js";
+import { AgentExecutionStore } from "./agent-execution-store.js";
+import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
+import { createTestLogger } from "../../test-utils/test-logger.js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import {
   AgentMessageQueue,
+  AGENT_MESSAGE_DISPATCH_TIMEOUT_MS,
   type AgentMessageQueuePorts,
   type QueuedAgentMessage,
 } from "./agent-message-queue.js";
@@ -59,6 +65,7 @@ beforeEach(async () => {
 afterEach(async () => {
   queue.stop();
   await queue.flush();
+  vi.useRealTimers();
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -294,6 +301,119 @@ test("a hung dispatch does not prevent later reconciliation for another recipien
   } finally {
     release();
     await Promise.all([first, second]);
+  }
+});
+
+test.each(["started", "busy", "reject"] as const)(
+  "timed-out dispatch is terminal across restart and late %s cannot replay it",
+  async (lateResult) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release!: () => void;
+    const hung = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let signal!: AbortSignal;
+    ports.dispatch = async (record, dispatchSignal) => {
+      dispatched.push(record.clientMessageId);
+      if (record.clientMessageId === "hung") {
+        signal = dispatchSignal;
+        started();
+        await hung;
+        if (lateResult === "reject") throw new Error("late failure");
+        return lateResult;
+      }
+      return "started";
+    };
+    await enqueue("hung");
+    await enqueue("next");
+    const draining = queue.reconcile();
+    await entered;
+    await vi.advanceTimersByTimeAsync(AGENT_MESSAGE_DISPATCH_TIMEOUT_MS);
+    await draining;
+    expect(signal.aborted).toBe(true);
+    expect(dispatched).toEqual(["hung", "next"]);
+    expect(await queue.get("recipient", "hung")).toMatchObject({
+      state: "settled",
+      errorCode: "dispatch_timeout",
+    });
+    release();
+    await queue.reconcile();
+    queue.stop();
+    queue = new AgentMessageQueue(directory, ports);
+    await enqueue("hung");
+    await queue.reconcile();
+    expect(await queue.get("recipient", "hung")).toMatchObject({
+      state: "settled",
+      errorCode: "dispatch_timeout",
+    });
+    expect(dispatched).toEqual(["hung", "next"]);
+  },
+);
+
+test("a cold resume returning after timeout cannot admit the expired prompt", async () => {
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(directory, "agents"), logger);
+  const executionStore = new AgentExecutionStore(path.join(directory, "executions"));
+  let entered!: () => void;
+  const resuming = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const manager = new AgentManager({
+    logger,
+    registry: storage,
+    executionStore,
+    messageQueueDirectory: path.join(directory, "queue"),
+    clients: createTestAgentClients({
+      beforeResumeSession: async () => {
+        entered();
+        await held;
+      },
+    }),
+  });
+  const stream = vi.spyOn(manager, "streamAgent");
+  try {
+    const agent = await manager.createAgent(
+      { provider: "codex", cwd: directory },
+      "00000000-0000-4000-8000-000000000901",
+      { workspaceId: "queue-workspace" },
+    );
+    await manager.closeAgent(agent.id);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await manager.enqueueAgentMessage(agent.id, "expired", { clientMessageId: "expired" });
+    await resuming;
+    await vi.advanceTimersByTimeAsync(AGENT_MESSAGE_DISPATCH_TIMEOUT_MS);
+    vi.useRealTimers();
+    const queueDirectory = path.join(directory, "queue");
+    await expect
+      .poll(async () => {
+        const [name] = await readdir(queueDirectory);
+        return JSON.parse(await readFile(path.join(queueDirectory, name!), "utf8")).errorCode;
+      })
+      .toBe("dispatch_timeout");
+    release();
+    await expect.poll(() => manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+    await manager.flush();
+    expect(stream).not.toHaveBeenCalled();
+    await manager.enqueueAgentMessage(agent.id, "next", { clientMessageId: "next" });
+    await expect.poll(() => stream.mock.calls.length).toBe(1);
+    expect(stream).toHaveBeenCalledWith(agent.id, "next", { clientMessageId: "next" });
+    manager.prepareForShutdown();
+    await manager.closeAgent(agent.id);
+  } finally {
+    release();
+    vi.useRealTimers();
+    manager.prepareForShutdown();
+    await manager.flushForShutdown();
+    await storage.flush();
+    vi.restoreAllMocks();
   }
 });
 

@@ -6,6 +6,10 @@ import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import type { AgentPromptInput, AgentRunOptions } from "./agent-sdk-types.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 
+// Admission can cold-resume a provider and hydrate its timeline, but does not wait for a turn.
+// Two minutes allows that startup work while bounding a stalled provider resume.
+export const AGENT_MESSAGE_DISPATCH_TIMEOUT_MS = 120_000;
+
 export interface AgentMessageMetadata {
   sessionMode?: string;
   notifyOnFinish?: { callerAgentId: string };
@@ -21,6 +25,7 @@ const recordSchema = z.object({
     sessionMode: z.string().optional(),
     notifyOnFinish: z.object({ callerAgentId: z.string() }).optional(),
   }),
+  // A settled record can also be a terminal admission failure, identified by errorCode.
   state: z.enum(["pending", "dispatching", "settled", "unknown", "blocked"]),
   errorCode: z.string().optional(),
 });
@@ -35,7 +40,11 @@ export interface AgentMessageQueuePorts {
   recipient(agentId: string): Promise<"idle" | "busy" | "unavailable">;
   execution(agentId: string, clientMessageId: string): Promise<AgentExecution | null>;
   // Admission must synchronously reserve the recipient after its last busy/archive check.
-  dispatch(record: QueuedAgentMessage): Promise<"started" | "busy" | "unavailable">;
+  // Dispatch must check the signal immediately before synchronous prompt admission.
+  dispatch(
+    record: QueuedAgentMessage,
+    signal: AbortSignal,
+  ): Promise<"started" | "busy" | "unavailable">;
 }
 
 /** Durable FIFO admission. Uncertain submissions block their recipient rather than replaying. */
@@ -196,8 +205,17 @@ export class AgentMessageQueue {
         await this.exclusive(() => this.save({ ...record, state: "pending" }));
         return;
       }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), AGENT_MESSAGE_DISPATCH_TIMEOUT_MS);
       try {
-        const admission = await this.ports.dispatch(record);
+        const admission = await new Promise<"started" | "busy" | "unavailable">(
+          (resolve, reject) => {
+            controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+              once: true,
+            });
+            this.ports.dispatch(record, controller.signal).then(resolve, reject);
+          },
+        );
         if (admission !== "started") {
           await this.exclusive(() =>
             this.save({
@@ -208,10 +226,19 @@ export class AgentMessageQueue {
           );
         }
       } catch {
+        if (controller.signal.aborted) {
+          // Never replay a timed-out admission, even if its provider finishes resuming later.
+          await this.exclusive(() =>
+            this.save({ ...record, state: "settled", errorCode: "dispatch_timeout" }),
+          );
+          continue;
+        }
         // Even a missing execution receipt cannot prove that a provider rejected the prompt.
         await this.exclusive(() =>
           this.save({ ...record, state: "unknown", errorCode: "admission_unknown" }),
         );
+      } finally {
+        clearTimeout(timeout);
       }
       return;
     }

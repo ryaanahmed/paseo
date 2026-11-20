@@ -934,9 +934,14 @@ export class AgentManager {
       recipient: (agentId) => this.queuedMessageRecipient(agentId),
       execution: (agentId, clientMessageId) =>
         this.getExecution(agentId, { kind: "submission", clientMessageId }),
-      dispatch: (message) => this.dispatchQueuedMessage(message),
+      dispatch: (message, signal) => this.dispatchQueuedMessage(message, signal),
       onState: (message) => {
-        if (message.state === "unknown" || message.state === "blocked") {
+        if (message.errorCode === "dispatch_timeout") {
+          this.logger.warn(
+            { agentId: message.agentId, clientMessageId: message.clientMessageId },
+            "Queued message admission timed out; message will not be retried",
+          );
+        } else if (message.state === "unknown" || message.state === "blocked") {
           this.logger.warn(
             {
               agentId: message.agentId,
@@ -1004,9 +1009,10 @@ export class AgentManager {
 
   private async dispatchQueuedMessage(
     message: QueuedAgentMessage,
+    signal: AbortSignal,
   ): Promise<"started" | "busy" | "unavailable"> {
     try {
-      return await this.dispatchQueuedMessageInner(message);
+      return await this.dispatchQueuedMessageInner(message, signal);
     } catch (error) {
       await this.notifyQueuedMessageStartupFailure(message, error);
       throw error;
@@ -1064,6 +1070,7 @@ export class AgentManager {
 
   private async dispatchQueuedMessageInner(
     message: QueuedAgentMessage,
+    signal: AbortSignal,
   ): Promise<"started" | "busy" | "unavailable"> {
     if (!this.acceptingAgentRegistrations) return "busy";
     if ((await this.queuedMessageRecipient(message.agentId)) === "unavailable")
@@ -1073,67 +1080,93 @@ export class AgentManager {
       agentStorage: this.registry!,
       logger: this.logger,
     });
+    signal.throwIfAborted();
     return this.runLifecycleMutation(message.agentId, () =>
-      this.runForegroundMutation(message.agentId, async () => {
-        if (!this.acceptingAgentRegistrations) return "busy";
-        const recipient = await this.queuedMessageRecipient(message.agentId);
-        if (recipient !== "idle") return recipient;
-        if (message.metadata.sessionMode)
-          await this.setAgentMode(message.agentId, message.metadata.sessionMode);
-        // Register durable notification intent before the final synchronous admission check.
-        let notification: FinishRegistration | undefined;
-        if (message.metadata.notifyOnFinish) {
-          if (!this.finishSubscriptions) throw new Error("Finish subscriptions are not configured");
-          notification = await this.finishSubscriptions().register(
-            {
-              childAgentId: message.agentId,
-              callerAgentId: message.metadata.notifyOnFinish.callerAgentId,
-            },
-            true,
-          );
-        }
-        // Nothing may await between the final busy check and streamAgent's synchronous reservation.
-        const agent = this.getAgent(message.agentId);
-        if (
-          !agent ||
-          this.hasInFlightRun(message.agentId) ||
-          agent?.pendingPermissions.size ||
-          agent?.lifecycle === "running"
-        ) {
-          await notification?.reject();
-          return "busy";
-        }
-        let iterator: AsyncGenerator<AgentStreamEvent>;
+      this.runForegroundMutation(message.agentId, () =>
+        this.runQueuedMessageAdmission(message, signal),
+      ),
+    );
+  }
+
+  private async runQueuedMessageAdmission(
+    message: QueuedAgentMessage,
+    signal: AbortSignal,
+  ): Promise<"started" | "busy" | "unavailable"> {
+    signal.throwIfAborted();
+    // Release the mutation lane on timeout; the abandoned continuation still checks before admission.
+    let abort!: () => void;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    const admission = (async (): Promise<"started" | "busy" | "unavailable"> => {
+      if (!this.acceptingAgentRegistrations) return "busy";
+      const recipient = await this.queuedMessageRecipient(message.agentId);
+      if (recipient !== "idle") return recipient;
+      if (message.metadata.sessionMode)
+        await this.setAgentMode(message.agentId, message.metadata.sessionMode);
+      // Register durable notification intent before the final synchronous admission check.
+      let notification: FinishRegistration | undefined;
+      if (message.metadata.notifyOnFinish) {
+        if (!this.finishSubscriptions) throw new Error("Finish subscriptions are not configured");
+        notification = await this.finishSubscriptions().register(
+          {
+            childAgentId: message.agentId,
+            callerAgentId: message.metadata.notifyOnFinish.callerAgentId,
+          },
+          true,
+        );
+      }
+      // Nothing may await between cancellation/busy checks and streamAgent's synchronous reservation.
+      if (signal.aborted) {
+        await notification?.reject();
+        signal.throwIfAborted();
+      }
+      const agent = this.getAgent(message.agentId);
+      if (
+        !agent ||
+        this.hasInFlightRun(message.agentId) ||
+        agent?.pendingPermissions.size ||
+        agent?.lifecycle === "running"
+      ) {
+        await notification?.reject();
+        return "busy";
+      }
+      let iterator: AsyncGenerator<AgentStreamEvent>;
+      try {
+        iterator = this.streamAgent(message.agentId, message.prompt, message.options);
+        notification?.accept();
+      } catch (error) {
+        await notification?.reject();
+        throw error;
+      }
+      void (async () => {
         try {
-          iterator = this.streamAgent(message.agentId, message.prompt, message.options);
-          notification?.accept();
+          for await (const _event of iterator) {
+            /* AgentManager publishes the execution events. */
+          }
         } catch (error) {
           await notification?.reject();
-          throw error;
+          await this.notifyQueuedMessageStartupFailure(message, error);
+          this.logger.error(
+            {
+              err: error,
+              agentId: message.agentId,
+              clientMessageId: message.clientMessageId,
+            },
+            "Queued agent execution failed; inspect exact execution receipt",
+          );
+        } finally {
+          this.reconcileAgentMessages();
         }
-        void (async () => {
-          try {
-            for await (const _event of iterator) {
-              /* AgentManager publishes the execution events. */
-            }
-          } catch (error) {
-            await notification?.reject();
-            await this.notifyQueuedMessageStartupFailure(message, error);
-            this.logger.error(
-              {
-                err: error,
-                agentId: message.agentId,
-                clientMessageId: message.clientMessageId,
-              },
-              "Queued agent execution failed; inspect exact execution receipt",
-            );
-          } finally {
-            this.reconcileAgentMessages();
-          }
-        })();
-        return "started";
-      }),
-    );
+      })();
+      return "started";
+    })();
+    try {
+      return await Promise.race([admission, aborted]);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
   }
 
   private configurePaseoTools(options: AgentManagerOptions): void {
