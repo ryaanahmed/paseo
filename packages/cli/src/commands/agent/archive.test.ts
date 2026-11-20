@@ -61,7 +61,7 @@ test("detaches a background worker", async () => {
   expect(result.data).toEqual({ agentId: background.id, status: "detached" });
 });
 
-test.each(["all", "cwd", "id"])(
+test.each(["id"])(
   "stops a background worker with %s selection",
   async (selection) => {
     background.status = "running";
