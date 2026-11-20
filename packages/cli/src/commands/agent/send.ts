@@ -21,6 +21,7 @@ export interface AgentSendResult {
   messageId?: string;
   executionId?: string;
   message: string;
+  deliveryHint?: string;
 }
 
 /** Schema for agent send output */
@@ -31,6 +32,7 @@ export const agentSendSchema: OutputSchema<AgentSendResult> = {
     { header: "STATUS", field: "status", width: 12 },
     { header: "MESSAGE ID", field: "messageId" },
     { header: "MESSAGE", field: "message", width: 40 },
+    { header: "DELIVERY", field: "deliveryHint" },
   ],
 };
 
@@ -268,6 +270,12 @@ function buildAcceptedSendResult(input: AcceptedSendInput): AgentSendResult {
   return {
     agentId: input.agentId,
     messageId: input.messageId,
+    ...(input.queued
+      ? {
+          deliveryHint:
+            "If the recipient is busy, this message waits until its turn ends. Use --steer to deliver at once.",
+        }
+      : {}),
     status: input.queued ? "queued" : "sent",
     message: input.queued
       ? "Message queued; not waiting for execution"

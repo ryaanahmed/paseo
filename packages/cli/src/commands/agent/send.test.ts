@@ -508,3 +508,34 @@ it.each(["--interrupt", "--steer", "--queue"])("rejects --behavior combined with
     command.parse(["recipient", "hello", "--behavior", "steer", flag], { from: "user" }),
   ).toThrow();
 });
+
+it("explains queued delivery to a busy recipient in text and additive JSON output", async () => {
+  const client = recordingClient();
+  const snapshot = await client.fetch({ agentId: "recipient" });
+  client.fetch.mockResolvedValue({
+    ...snapshot!,
+    agent: { ...snapshot!.agent, status: "running" },
+  });
+  const result = await runSendCommand(
+    "recipient",
+    "next",
+    { daemonTarget, asUser: true, queue: true, wait: false },
+    new Command(),
+  );
+  expect(result.data).toMatchObject({
+    agentId: "resolved-recipient",
+    status: "queued",
+    messageId: expect.any(String),
+    message: "Message queued; not waiting for execution",
+    deliveryHint:
+      "If the recipient is busy, this message waits until its turn ends. Use --steer to deliver at once.",
+  });
+  const output = renderTable(result, {
+    format: "table",
+    quiet: false,
+    noHeaders: false,
+    noColor: true,
+  });
+  expect(output).toContain("waits until its turn ends");
+  expect(output).toContain("--steer");
+});
