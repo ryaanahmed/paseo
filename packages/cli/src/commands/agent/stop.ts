@@ -54,9 +54,7 @@ export async function runStopCommand(
   const client = await connectToDaemon({ target: options.daemonTarget });
 
   try {
-    const fetchPayload = await client.fetchAgents({
-      filter: { includeArchived: true, includeBackground: true },
-    });
+    const fetchPayload = await client.fetchAgents({ filter: { includeArchived: true } });
     let agents = fetchPayload.entries.map((entry) => entry.agent);
     const stoppedIds: string[] = [];
 
