@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readdir, readFile, writeFile, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { AgentManager } from "./agent-manager.js";
@@ -11,6 +11,7 @@ import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import {
   AgentMessageQueue,
   AGENT_MESSAGE_DISPATCH_TIMEOUT_MS,
+  AGENT_MESSAGE_RETENTION_MS,
   type AgentMessageQueuePorts,
   type QueuedAgentMessage,
 } from "./agent-message-queue.js";
@@ -353,6 +354,62 @@ test.each(["started", "busy", "reject"] as const)(
     expect(dispatched).toEqual(["hung", "next"]);
   },
 );
+
+test("retention prunes old terminal records but preserves pending and uncertain legacy records", async () => {
+  for (const id of ["delivered", "failed", "blocked", "pending", "unknown", "recent"]) {
+    await enqueue(id);
+  }
+  queue.stop();
+  const old = Date.now() - AGENT_MESSAGE_RETENTION_MS - 1000;
+  for (const name of await readdir(directory)) {
+    const file = path.join(directory, name);
+    const record = JSON.parse(await readFile(file, "utf8"));
+    const id = record.clientMessageId;
+    if (id === "delivered" || id === "failed" || id === "recent") record.state = "settled";
+    if (id === "failed") record.errorCode = "dispatch_timeout";
+    if (id === "blocked") record.state = "blocked";
+    if (id === "unknown") record.state = "unknown";
+    await writeFile(file, JSON.stringify(record));
+    const written = new Date(id === "recent" ? Date.now() : old);
+    await utimes(file, written, written);
+  }
+  queue = new AgentMessageQueue(directory, ports);
+  state = "busy";
+  await queue.reconcile();
+  expect(await queue.get("recipient", "delivered")).toBeNull();
+  expect(await queue.get("recipient", "failed")).toBeNull();
+  expect(await queue.get("recipient", "blocked")).toBeNull();
+  expect(await queue.get("recipient", "pending")).toMatchObject({ state: "pending" });
+  expect(await queue.get("recipient", "unknown")).toMatchObject({ state: "unknown" });
+  expect(await queue.get("recipient", "recent")).toMatchObject({ state: "settled" });
+  expect(await readdir(directory)).toHaveLength(3);
+  // The old pending record still delivers normally after pruning and another restart.
+  queue.stop();
+  queue = new AgentMessageQueue(directory, ports);
+  state = "idle";
+  await queue.reconcile();
+  expect(dispatched).toEqual(["pending"]);
+});
+
+test("newly settled records retain their settlement time across restart", async () => {
+  await enqueue("one");
+  executions.set("one", execution("one", "completed"));
+  await queue.reconcile();
+  const settled = await queue.get("recipient", "one");
+  expect(settled?.settledAt).toEqual(expect.any(Number));
+  queue.stop();
+  queue = new AgentMessageQueue(directory, ports);
+  await queue.reconcile();
+  expect((await queue.get("recipient", "one"))?.settledAt).toBe(settled?.settledAt);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(settled!.settledAt! + AGENT_MESSAGE_RETENTION_MS);
+  await queue.reconcile();
+  expect(await readdir(directory)).toHaveLength(1);
+  vi.setSystemTime(settled!.settledAt! + AGENT_MESSAGE_RETENTION_MS + 1);
+  await queue.reconcile();
+  expect(await queue.get("recipient", "one")).toBeNull();
+  expect(await readdir(directory)).toEqual([]);
+});
 
 test("a cold resume returning after timeout cannot admit the expired prompt", async () => {
   const logger = createTestLogger();

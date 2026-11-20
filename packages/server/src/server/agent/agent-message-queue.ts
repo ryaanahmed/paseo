@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, mkdir, chmod } from "node:fs/promises";
+import { readdir, readFile, mkdir, chmod, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
@@ -9,6 +9,7 @@ import { writeJsonFileAtomic } from "../atomic-file.js";
 // Admission can cold-resume a provider and hydrate its timeline, but does not wait for a turn.
 // Two minutes allows that startup work while bounding a stalled provider resume.
 export const AGENT_MESSAGE_DISPATCH_TIMEOUT_MS = 120_000;
+export const AGENT_MESSAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface AgentMessageMetadata {
   sessionMode?: string;
@@ -28,6 +29,7 @@ const recordSchema = z.object({
   // A settled record can also be a terminal admission failure, identified by errorCode.
   state: z.enum(["pending", "dispatching", "settled", "unknown", "blocked"]),
   errorCode: z.string().optional(),
+  settledAt: z.number().nonnegative().optional(),
 });
 
 export type QueuedAgentMessage = Omit<z.infer<typeof recordSchema>, "prompt" | "options"> & {
@@ -169,6 +171,7 @@ export class AgentMessageQueue {
   }
 
   private async drainRecipient(agentId: string): Promise<void> {
+    await this.prune(agentId);
     const ordered = [...this.records.values()]
       .filter((record) => record.agentId === agentId && record.state !== "settled")
       .sort((left, right) => left.sequence - right.sequence);
@@ -244,6 +247,19 @@ export class AgentMessageQueue {
     }
   }
 
+  private async prune(agentId: string): Promise<void> {
+    const cutoff = Date.now() - AGENT_MESSAGE_RETENTION_MS;
+    await this.exclusive(async () => {
+      for (const [id, record] of this.records) {
+        const terminal = record.state === "settled" || record.state === "blocked";
+        if (record.agentId !== agentId || !terminal || record.settledAt === undefined) continue;
+        if (record.settledAt >= cutoff) continue;
+        await rm(path.join(this.directory, `${id}.json`), { force: true });
+        this.records.delete(id);
+      }
+    });
+  }
+
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const work = this.mutation.then(operation);
     this.mutation = work.then(
@@ -254,6 +270,8 @@ export class AgentMessageQueue {
   }
 
   private async save(record: QueuedAgentMessage): Promise<void> {
+    const terminal = record.state === "settled" || record.state === "blocked";
+    if (terminal && record.settledAt === undefined) record = { ...record, settledAt: Date.now() };
     const parsed = recordSchema.parse(record) as QueuedAgentMessage;
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     await chmod(this.directory, 0o700);
@@ -279,6 +297,14 @@ export class AgentMessageQueue {
       ) as QueuedAgentMessage;
       if (name !== `${key(record.agentId, record.clientMessageId)}.json`)
         throw new Error("agent_message_record_identity_mismatch");
+      // Legacy settled records have no timestamp; their last file write starts retention.
+      if (
+        (record.state === "settled" || record.state === "blocked") &&
+        record.settledAt === undefined
+      ) {
+        const info = await stat(path.join(this.directory, name));
+        record = { ...record, settledAt: info.mtimeMs };
+      }
       this.nextSequence = Math.max(this.nextSequence, record.sequence + 1);
       if (record.state === "dispatching") {
         const execution = await this.ports.execution(record.agentId, record.clientMessageId);
