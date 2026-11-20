@@ -269,3 +269,44 @@ test("runtime retirement permits unsubmitted native packets but refuses uncertai
   await queue.reconcile();
   expect(queue.hasUncertainAdmission("recipient")).toBe(false);
 });
+
+test("a hung dispatch does not prevent later reconciliation for another recipient", async () => {
+  let release!: () => void;
+  const hung = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  ports.dispatch = async (record) => {
+    dispatched.push(record.clientMessageId);
+    if (record.agentId === "recipient") await hung;
+    return "started";
+  };
+  await enqueue("hung");
+  const first = queue.reconcile();
+  await expect.poll(() => dispatched).toEqual(["hung"]);
+  await queue.enqueue({
+    agentId: "other",
+    prompt: "next",
+    options: { clientMessageId: "next" },
+  });
+  const second = queue.reconcile();
+  try {
+    await expect.poll(() => dispatched).toEqual(["hung", "next"]);
+  } finally {
+    release();
+    await Promise.all([first, second]);
+  }
+});
+
+test("a rejected dispatch does not delay another recipient's later message", async () => {
+  ports.dispatch = async (record) => {
+    if (record.agentId === "recipient") throw new Error("provider failed");
+    dispatched.push(record.clientMessageId);
+    return "started";
+  };
+  await enqueue("failed");
+  await queue.reconcile();
+  await queue.enqueue({ agentId: "other", prompt: "next", options: { clientMessageId: "next" } });
+  await queue.reconcile();
+  expect(dispatched).toEqual(["next"]);
+  expect((await queue.get("recipient", "failed"))?.state).toBe("unknown");
+});

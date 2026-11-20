@@ -43,8 +43,8 @@ export class AgentMessageQueue {
   private readonly records = new Map<string, QueuedAgentMessage>();
   private initialized?: Promise<void>;
   private mutation = Promise.resolve();
-  private draining?: Promise<void>;
-  private reconcileRequested = false;
+  private readonly draining = new Map<string, Promise<void>>();
+  private readonly reconcileRequested = new Set<string>();
   private nextSequence = 0;
   private stopped = false;
 
@@ -123,18 +123,31 @@ export class AgentMessageQueue {
     return record ? structuredClone(record) : null;
   }
 
-  reconcile(): Promise<void> {
-    if (this.stopped) return Promise.resolve();
-    this.reconcileRequested = true;
-    this.draining ??= (async () => {
+  async reconcile(): Promise<void> {
+    if (this.stopped) return;
+    await this.initialize();
+    const recipients = new Set([...this.records.values()].map((record) => record.agentId));
+    const results = await Promise.allSettled(
+      [...recipients].map((agentId) => this.reconcileRecipient(agentId)),
+    );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  }
+
+  private reconcileRecipient(agentId: string): Promise<void> {
+    this.reconcileRequested.add(agentId);
+    const existing = this.draining.get(agentId);
+    if (existing) return existing;
+    const work = (async () => {
       do {
-        this.reconcileRequested = false;
-        await this.drain();
-      } while (this.reconcileRequested && !this.stopped);
+        this.reconcileRequested.delete(agentId);
+        await this.drainRecipient(agentId);
+      } while (this.reconcileRequested.has(agentId) && !this.stopped);
     })().finally(() => {
-      this.draining = undefined;
+      this.draining.delete(agentId);
     });
-    return this.draining;
+    this.draining.set(agentId, work);
+    return work;
   }
 
   stop(): void {
@@ -142,19 +155,8 @@ export class AgentMessageQueue {
   }
 
   async flush(): Promise<void> {
-    await this.draining;
+    await Promise.allSettled(this.draining.values());
     await this.mutation;
-  }
-
-  private async drain(): Promise<void> {
-    await this.initialize();
-    const recipients = new Set([...this.records.values()].map((record) => record.agentId));
-    // One recipient's running turn never holds up another recipient's admission.
-    const results = await Promise.allSettled(
-      [...recipients].map((agentId) => this.drainRecipient(agentId)),
-    );
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed?.status === "rejected") throw failed.reason;
   }
 
   private async drainRecipient(agentId: string): Promise<void> {
