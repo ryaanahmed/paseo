@@ -57,7 +57,9 @@ export async function runArchiveCommand(
   const client = await connectToDaemon({ target: options.daemonTarget });
 
   try {
-    const agents = await fetchAllAgents(client, { filter: { includeArchived: true } });
+    const agents = await fetchAllAgents(client, {
+      filter: { includeArchived: true, includeBackground: true },
+    });
     const agentId = resolveAgentId(agentIdArg, agents);
     if (!agentId) {
       const error: CommandError = {

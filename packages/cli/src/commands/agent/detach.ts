@@ -28,7 +28,9 @@ export async function runDetachCommand(
   const client = await connectToDaemon({ target: options.daemonTarget });
 
   try {
-    const payload = await client.fetchAgents({ filter: { includeArchived: true } });
+    const payload = await client.fetchAgents({
+      filter: { includeArchived: true, includeBackground: true },
+    });
     const agentId = resolveAgentId(
       agentIdArg,
       payload.entries.map((entry) => entry.agent),
