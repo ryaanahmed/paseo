@@ -172,6 +172,7 @@
                 "realpathSync",
                 "renameSync",
                 "rmSync",
+                "statSync",
                 "writeFileSync"
               ],
               // TODO: constructor load plus runtime renew/revoke/prune use synchronous persistence; introduce ordered async mutations and readiness.

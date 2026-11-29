@@ -67,7 +67,9 @@ export async function runLsCommand(
   const client = await connectToDaemon({ target: options.daemonTarget });
 
   try {
-    const agentsPayload = await client.fetchAgents({ filter: { includeArchived: true } });
+    const agentsPayload = await client.fetchAgents({
+      filter: { includeArchived: true, includeBackground: true },
+    });
     const agents = agentsPayload.entries.map((entry) => entry.agent);
     await client.close();
 

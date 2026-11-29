@@ -1,5 +1,13 @@
-import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { chmodSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmodSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
@@ -9,7 +17,8 @@ export const PRIVATE_FILE_MODE = 0o600;
 function applyPrivateMode(target: string, mode: number): void {
   if (process.platform === "win32") return;
   try {
-    chmodSync(target, mode);
+    // chmod changes ctime even when the permission bits already match.
+    if ((statSync(target).mode & 0o7777) !== mode) chmodSync(target, mode);
   } catch {
     // Permissions are not portable; creation must still work on such filesystems.
   }
@@ -56,7 +65,13 @@ function resolveSymlinkedFile(filePath: string): string {
 
 export async function ensurePrivateFileAsync(filePath: string): Promise<void> {
   if (process.platform === "win32") return;
-  await chmod(filePath, PRIVATE_FILE_MODE).catch(() => {});
+  try {
+    if (((await stat(filePath)).mode & 0o7777) !== PRIVATE_FILE_MODE) {
+      await chmod(filePath, PRIVATE_FILE_MODE);
+    }
+  } catch {
+    // Permission repair is best-effort on filesystems without POSIX modes.
+  }
 }
 
 export async function writePrivateFileAtomic(filePath: string, data: string): Promise<void> {

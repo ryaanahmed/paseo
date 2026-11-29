@@ -1,9 +1,10 @@
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render } from "../../output/index.js";
 import { permitResponseSchema, toPermissionResponseItem } from "./allow.js";
-import { listPendingPermissions } from "./ls.js";
+import { Command } from "commander";
+import { listPendingPermissions, runLsCommand } from "./ls.js";
 
 const agentId = "2d85f428-fdaf-4d98-906f-c583de2b805f";
 
@@ -18,6 +19,26 @@ const agent = {
   id: agentId,
   pendingPermissions: [writeRequest, editRequest],
 } as AgentSnapshotPayload;
+
+const fetchAgents = vi.fn(async (options: { filter: { includeBackground?: boolean } }) => ({
+  entries: options.filter.includeBackground ? [{ agent: { ...agent, background: true } }] : [],
+}));
+
+vi.mock("../../utils/client.js", () => ({
+  connectToDaemon: async () => ({ fetchAgents, close: async () => undefined }),
+}));
+
+it("includes pending permissions from background workers in permit ls", async () => {
+  const result = await runLsCommand(
+    { daemonTarget: { kind: "instance", home: "/isolated" } },
+    new Command(),
+  );
+
+  expect(fetchAgents).toHaveBeenCalledExactlyOnceWith({
+    filter: { includeArchived: true, includeBackground: true },
+  });
+  expect(result.data.map(({ id }) => id)).toEqual([writeRequest.id, editRequest.id]);
+});
 
 describe("permit ls output", () => {
   it("emits full request ids that permit allow accepts", () => {
