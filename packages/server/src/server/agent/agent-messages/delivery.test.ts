@@ -109,6 +109,42 @@ test("recipient timers are independent, later messages form another batch, and c
   expect(() => delivery.enqueue({ recipientId: "a", source, prompt: "closed" })).toThrow("closed");
 });
 
+test("a stalled recipient cannot block a later recipient's queued message", async () => {
+  const clock = createClock();
+  const stalled = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const sent: string[] = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    dispatch: async ({ recipientId }) => {
+      sent.push(recipientId);
+      if (recipientId === "stalled") {
+        entered.resolve();
+        await stalled.promise;
+      }
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const source = { kind: "agent-message" as const, agentId: "worker" };
+  const first = delivery.enqueue({ recipientId: "stalled", source, prompt: "first" });
+  clock.advance(2000);
+  try {
+    await entered.promise;
+    const second = delivery.enqueue({ recipientId: "free", source, prompt: "second" });
+    clock.advance(2000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(sent).toEqual(["stalled", "free"]);
+    await expect(second.dispatched).resolves.toBe("turn_started");
+  } finally {
+    stalled.resolve();
+    await delivery.close();
+  }
+  await expect(first.dispatched).resolves.toBe("turn_started");
+});
+
 test("explicit interrupt and conflicting session modes retain ordered dispatch boundaries", async () => {
   const sent: Array<{
     activeTurnBehavior: string;
