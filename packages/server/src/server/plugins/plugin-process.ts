@@ -14,6 +14,7 @@ import type {
 } from "@getpaseo/plugin";
 import type {
   PluginHandlerContext,
+  PluginHookContext,
   PluginNotificationSendInput,
   PluginNotificationSendResult,
   PluginNotifications,
@@ -120,6 +121,39 @@ export function createPluginWorker(options: {
   const hooks = new PluginHookHandlers(() => {
     send({ type: "hooks.changed", hooks: hooks.catalog() });
   }, agentTools);
+  const readyHandlers = new Map<
+    AbortController,
+    (context: PluginHookContext) => void | Promise<void>
+  >();
+  let acceptingReadyHandlers = false;
+  let activated = false;
+
+  function onReady(handler: (context: PluginHookContext) => void | Promise<void>): () => void {
+    if (!acceptingReadyHandlers) {
+      throw new Error("Register readiness handlers during the plugin contribution");
+    }
+    const controller = new AbortController();
+    readyHandlers.set(controller, handler);
+    return () => {
+      controller.abort();
+      readyHandlers.delete(controller);
+    };
+  }
+
+  function activate(): void {
+    if (activated || !paseo) return;
+    activated = true;
+    const readyPaseo = paseo;
+    for (const [controller, handler] of readyHandlers) {
+      void Promise.resolve()
+        .then(() => {
+          if (controller.signal.aborted) return;
+          return handler({ paseo: readyPaseo, signal: controller.signal });
+        })
+        .catch((error) => console.error("Plugin readiness handler failed", error));
+    }
+  }
+
   const handlers = new Map<string, RegisteredRpc>();
   const subscriptions = new PluginSubscriptionHandlers({ send, sendAndWait });
   const providers = new Map<string, ProviderRegistration>();
@@ -520,7 +554,13 @@ export function createPluginWorker(options: {
           send({ type: "settings.changed", settingsId }),
         )
       : null;
+    acceptingReadyHandlers = true;
     const contributedCleanup = contribute({
+      get dataDirectory() {
+        if (!message.dataDirectory) throw new Error("Plugin data storage is unavailable");
+        return message.dataDirectory;
+      },
+      onReady,
       handle,
       registerProvider,
       registerUsageSource,
@@ -531,6 +571,7 @@ export function createPluginWorker(options: {
       on: hooks.on,
       before: hooks.before,
     });
+    acceptingReadyHandlers = false;
     if (typeof contributedCleanup !== "function") {
       throw new Error("Plugin contribution must return a cleanup function");
     }
@@ -564,6 +605,8 @@ export function createPluginWorker(options: {
   async function shutdown(): Promise<void> {
     if (stopping) return;
     stopping = true;
+    for (const controller of readyHandlers.keys()) controller.abort();
+    readyHandlers.clear();
     const releaseApi = paseo
       ?.dispose()
       .catch((error) => console.error("Plugin API cleanup failed", error));
@@ -806,6 +849,7 @@ export function createPluginWorker(options: {
     const message = parsed.data;
     if (message.type === "initialize") {
       void initialize(message).catch(async (error) => {
+        acceptingReadyHandlers = false;
         send({ type: "fatal", error: describeError(error) });
         await paseo
           ?.dispose()
@@ -821,6 +865,10 @@ export function createPluginWorker(options: {
     if (handleNotificationMessage(message)) return;
     if (stopping) {
       rejectWhileStopping(message);
+      return;
+    }
+    if (message.type === "activate") {
+      activate();
       return;
     }
     if (handleToolMessage(message)) return;

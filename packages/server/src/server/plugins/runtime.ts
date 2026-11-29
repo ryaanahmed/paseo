@@ -432,7 +432,7 @@ export class PluginRuntime {
       await this.stopPlugin(loaded);
       throw new Error(`Plugin start cancelled: ${pluginId}`);
     }
-    this.plugins.set(pluginId, loaded);
+    await this.publishPlugin(loaded);
     this.appendLog(pluginId, "stdout", "[paseo] Plugin ready");
   }
 
@@ -451,8 +451,20 @@ export class PluginRuntime {
       bundle: "",
       clientBundle: bundles.clientBundle ?? "",
     });
-    this.plugins.set(input.id, loaded);
+    await this.publishPlugin(loaded);
     this.appendLog(input.id, "stdout", "[paseo] Plugin ready");
+  }
+
+  private async publishPlugin(loaded: LoadedPlugin): Promise<void> {
+    // The plugin can send SDK requests as soon as its readiness handlers start.
+    this.plugins.set(loaded.id, loaded);
+    if (!loaded.child) return;
+    try {
+      await send(loaded.child, { type: "activate" });
+    } catch (error) {
+      await this.stopPluginById(loaded.id);
+      throw error;
+    }
   }
 
   async validatePlugin(configuredPath: string): Promise<void> {
@@ -1183,6 +1195,13 @@ export class PluginRuntime {
             pluginDirectory: input.pluginDirectory,
             appVersion: this.daemonVersion,
             bundle,
+            dataDirectory: this.dependencies.settingsDirectory
+              ? path.join(
+                  path.dirname(this.dependencies.settingsDirectory),
+                  "plugin-data",
+                  pluginId,
+                )
+              : undefined,
             settingsDirectory: this.dependencies.settingsDirectory
               ? path.join(this.dependencies.settingsDirectory, pluginId)
               : undefined,

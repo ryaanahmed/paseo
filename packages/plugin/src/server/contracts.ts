@@ -4,7 +4,7 @@ import type { PluginRpcContract, PluginSubscriptionContract, PluginWireInput } f
 import type { PluginCleanup } from "../contracts.js";
 import type { ProviderRegistration } from "./provider.js";
 import type { UsageSourceRegistration } from "./usage.js";
-import type { PluginLifecycleRegistration } from "./lifecycle.js";
+import type { PluginHookContext, PluginLifecycleRegistration } from "./lifecycle.js";
 import type { PluginNotifications } from "./notifications.js";
 import type { WorktreeManagerRegistration } from "./worktree.js";
 
@@ -42,6 +42,10 @@ export interface PluginSettings<Schema extends ZodType> {
 }
 
 export interface PluginServerContext extends PluginLifecycleRegistration {
+  /** Persistent storage for this runtime plugin ID. The plugin creates the directory as needed. */
+  readonly dataDirectory: string;
+  /** Runs once after the host publishes the plugin. Removal or shutdown aborts the signal. */
+  onReady?(handler: (context: PluginHookContext) => void | Promise<void>): PluginCleanup;
   registerSettings<Schema extends ZodType>(
     definition: import("../settings.js").SettingsDefinition<Schema>,
   ): PluginSettings<Schema>;

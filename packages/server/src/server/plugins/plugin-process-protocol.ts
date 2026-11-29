@@ -79,6 +79,7 @@ export type PluginProcessRequest =
       providerId: string;
       request: { launch?: ProviderInstallationLaunch; installedVersion?: string };
     }
+  | { type: "activate" }
   | { type: "provider.installation.cancel"; requestId: string }
   | {
       type: "initialize";
@@ -87,6 +88,7 @@ export type PluginProcessRequest =
       appVersion: string;
       pluginDirectory: string;
       settingsDirectory?: string;
+      dataDirectory?: string;
     }
   | {
       type: "provider.catalog_key";
@@ -285,6 +287,7 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
           .strict(),
       })
       .strict(),
+    z.object({ type: z.literal("activate") }).strict(),
     z.object({ type: z.literal("provider.installation.cancel"), requestId: z.string() }).strict(),
     z
       .object({
@@ -294,6 +297,7 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         appVersion: z.string(),
         pluginDirectory: z.string(),
         settingsDirectory: z.string().optional(),
+        dataDirectory: z.string().optional(),
       })
       .strict(),
     z
