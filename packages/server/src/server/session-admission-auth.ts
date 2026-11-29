@@ -26,6 +26,7 @@ export async function resolveSessionAdmission(input: {
     }
     return { rejection: "incorrect_password" };
   }
+  if (credential.kind !== "password") return { rejection: "incorrect_password" };
   return (await compare(credential.password, passwordHash))
     ? { admission: { principalId: "owner", permissions: OWNER_PERMISSIONS } }
     : { rejection: "incorrect_password" };

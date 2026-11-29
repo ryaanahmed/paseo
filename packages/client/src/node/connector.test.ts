@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { afterEach, expect, test } from "vitest";
 import { WebSocketServer, WebSocket } from "ws";
-import { createHostTransportFactory, HostTransportBudget } from "./index.js";
+import { createHostClient, createHostTransportFactory, HostTransportBudget } from "./index.js";
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).toReversed()) await close();
@@ -214,4 +214,38 @@ test("encrypted connector refuses legacy endpoint security on a later attempt on
   expect(closed).toMatchObject({ code: 4002, reason: expect.stringContaining("legacy") });
   expect(opened).toBe(false);
   expect(legacyReceived).toEqual([]);
+});
+
+test("a host-link client sends only its grant token in hello", async () => {
+  const server = await endpoint();
+  const connected = once(server.wss, "connection");
+  const client = createHostClient(server.url, {
+    clientId: "host-link-probe",
+    hostLinkCredential: () => "grant-token",
+    reconnect: { enabled: false },
+    connectTimeoutMs: 2000,
+  });
+  cleanup.push(() => client.close());
+  const connecting = client.connect().catch(() => undefined);
+  const [socket, request] = (await connected) as [WebSocket, { headers: Record<string, unknown> }];
+  const [hello] = await once(socket, "message");
+  expect(JSON.parse(String(hello))).toMatchObject({
+    type: "hello",
+    auth: { kind: "hostLink", token: "grant-token" },
+  });
+  expect(request.headers.authorization).toBeUndefined();
+  socket.terminate();
+  await connecting;
+});
+
+test("a host-link credential travels only over SSH, WSS or loopback without a password", () => {
+  const config = { clientId: "probe", hostLinkCredential: () => "grant-token" };
+  expect(() => createHostClient("ws://10.0.0.5:6767/ws", config)).toThrow(
+    "encrypted transport or loopback",
+  );
+  expect(() => createHostClient("ws://127.0.0.1:6767/ws?password=secret", config)).toThrow(
+    "password connection",
+  );
+  expect(() => createHostClient("ws://127.0.0.1:6767/ws", config)).not.toThrow();
+  expect(() => createHostClient("wss://peer.example:6767/ws", config)).not.toThrow();
 });

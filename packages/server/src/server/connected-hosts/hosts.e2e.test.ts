@@ -1318,6 +1318,7 @@ test("channel output accounts for escaped text, awaits physical drain, and prese
   const endpoint = new DaemonLinkEndpoint({
     identity: "authenticated",
     permissions: () => ["daemon.read"],
+    peerOriginServerId: () => null,
     routed: () => false,
     bufferedAmount: () => physical.bufferedAmount,
     delivery,
@@ -1521,6 +1522,7 @@ test("cancelling a logical scope during admission settles it and releases its ow
   const endpoint = new DaemonLinkEndpoint({
     identity: "physical",
     permissions: () => ["daemon.read"],
+    peerOriginServerId: () => null,
     routed: () => false,
     bufferedAmount: () => 0,
     delivery,

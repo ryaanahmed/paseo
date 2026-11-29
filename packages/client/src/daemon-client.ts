@@ -273,6 +273,7 @@ function compatibleBearerPassword(password: string | null): string | null {
 type HelloAuth =
   | { kind: "password"; password: string }
   | { kind: "localCredential"; token: string }
+  | { kind: "hostLink"; token: string }
   | undefined;
 
 export type DaemonAuthFailureReason = "password_required" | "incorrect_password";
@@ -302,6 +303,13 @@ function chooseConnectionAuth(
   config: DaemonClientConfig,
   localCredential: string | undefined,
 ): { helloAuth: HelloAuth; headers: Record<string, string>; protocols?: string[] } {
+  // A host-link grant is the only credential on a peer link.
+  if (config.hostLinkCredential) {
+    if (config.password || config.authHeader || config.localCredential)
+      throw new Error("Host-link credential cannot be combined with owner credentials");
+    if (!localCredential) throw new Error("Host-link credential is unavailable");
+    return { helloAuth: { kind: "hostLink", token: localCredential }, headers: {} };
+  }
   const password = normalizePassword(config.password);
   let helloAuth: HelloAuth;
   if (localCredential) helloAuth = { kind: "localCredential", token: localCredential };
@@ -321,7 +329,7 @@ function chooseConnectionAuth(
 function resolveConnectionAuth(
   config: DaemonClientConfig,
 ): ReturnType<typeof chooseConnectionAuth> | Promise<ReturnType<typeof chooseConnectionAuth>> {
-  const resolution = config.localCredential?.();
+  const resolution = (config.hostLinkCredential ?? config.localCredential)?.();
   if (resolution instanceof Promise) {
     return resolution.then((credential) => chooseConnectionAuth(config, credential));
   }
@@ -460,6 +468,8 @@ export interface DaemonClientConfig {
   runtimeGeneration?: number | null;
   password?: string;
   localCredential?: () => string | undefined | Promise<string | undefined>;
+  /** Reads a grant token issued by the destination host for this daemon. */
+  hostLinkCredential?: () => string | undefined | Promise<string | undefined>;
   authHeader?: string;
   suppressSendErrors?: boolean;
   transportFactory?: DaemonTransportFactory;
@@ -1919,20 +1929,20 @@ export class DaemonClient {
         code: "unsupported_capability",
       });
   }
-  async listHosts(): Promise<HostDirectory> {
+  async listHosts(options: { includePeerHosts?: boolean } = {}): Promise<HostDirectory> {
     this.requireConnectedHosts();
     return (
       await this.sendCorrelatedSessionRequest({
-        message: { type: "hosts.list.request" },
+        message: { type: "hosts.list.request", ...options },
         responseType: "hosts.list.response",
       })
     ).directory;
   }
-  observeHosts(): OwnedSubscription<HostDirectory> {
+  observeHosts(options: { includePeerHosts?: boolean } = {}): OwnedSubscription<HostDirectory> {
     this.requireConnectedHosts();
     return this.owned.observe(async (accept) => {
       const result = await this.sendCorrelatedSessionRequest({
-        message: { type: "hosts.list.request", observe: true },
+        message: { type: "hosts.list.request", observe: true, ...options },
         responseType: "hosts.list.response",
       });
       if (!result.subscriptionId) throw new Error("Host omitted subscription identity");
@@ -4361,6 +4371,65 @@ export class DaemonClient {
   // ============================================================================
   // Agent Interaction
   // ============================================================================
+
+  private requirePeerMessages(): void {
+    if (this.lastServerInfoMessage?.features?.peerMessagesV1 !== true) {
+      throw Object.assign(new Error("Update the Paseo host to send peer messages."), {
+        code: "unsupported_capability",
+      });
+    }
+  }
+
+  /** Sends from an exact local agent through this daemon to a connected destination. */
+  async sendPeerMessage(
+    input: Omit<
+      Extract<SessionInboundMessage, { type: "agent.peer.send.request" }>,
+      "type" | "requestId"
+    >,
+  ): Promise<CorrelatedResponsePayload<"agent.peer.send.response">> {
+    this.requirePeerMessages();
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "agent.peer.send.request", ...input },
+      responseType: "agent.peer.send.response",
+    });
+  }
+
+  /** Delivers an origin-derived peer message over a grant-bound route. */
+  async deliverPeerMessage(
+    input: Omit<
+      Extract<SessionInboundMessage, { type: "agent.peer.deliver.request" }>,
+      "type" | "requestId"
+    >,
+  ): Promise<CorrelatedResponsePayload<"agent.peer.deliver.response">> {
+    this.requirePeerMessages();
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "agent.peer.deliver.request", ...input },
+      responseType: "agent.peer.deliver.response",
+    });
+  }
+
+  issueHostLink(
+    expectedOriginServerId: string,
+  ): Promise<CorrelatedResponsePayload<"host-link.issue.response">> {
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "host-link.issue.request", expectedOriginServerId },
+      responseType: "host-link.issue.response",
+    });
+  }
+
+  listHostLinks(): Promise<CorrelatedResponsePayload<"host-link.list.response">> {
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "host-link.list.request" },
+      responseType: "host-link.list.response",
+    });
+  }
+
+  revokeHostLink(grantId: string): Promise<CorrelatedResponsePayload<"host-link.revoke.response">> {
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "host-link.revoke.request", grantId },
+      responseType: "host-link.revoke.response",
+    });
+  }
 
   async sendAgentMessage(
     agentId: string,

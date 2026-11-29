@@ -1,6 +1,10 @@
 import type { AgentStreamEvent } from "../agent-sdk-types.js";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
-import type { AgentActiveTurnBehavior, AgentSnapshotPayload } from "@getpaseo/protocol/messages";
+import type {
+  AgentActiveTurnBehavior,
+  AgentSnapshotPayload,
+  DaemonPermission,
+} from "@getpaseo/protocol/messages";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
@@ -82,9 +86,16 @@ export interface ToolHosts {
 }
 
 /** Daemon MCP has the daemon's authority, bounded by the destination's admission of its link. */
-export function createToolHosts(hosts: ConnectedHosts): ToolHosts {
+export function createToolHosts(
+  hosts: ConnectedHosts,
+  context: {
+    permissions: readonly DaemonPermission[];
+    sourceId: string;
+    originSessionId: string;
+  } = { permissions: OWNER_PERMISSIONS, sourceId: "mcp", originSessionId: "mcp" },
+): ToolHosts {
   return {
-    directory: () => hosts.list(),
+    directory: () => hosts.list({ includePeerHosts: true }),
     async use(serverId, action, signal) {
       const lifetime = new AbortController();
       let routeFailure: unknown;
@@ -97,11 +108,12 @@ export function createToolHosts(hosts: ConnectedHosts): ToolHosts {
         let route: Awaited<ReturnType<ConnectedHosts["openRoute"]>> | undefined;
         void hosts
           .openRoute({
+            purpose: "agent",
             serverId,
             scopeId: randomUUID(),
-            sourceId: "mcp",
-            originSessionId: "mcp",
-            permissions: OWNER_PERMISSIONS,
+            sourceId: context.sourceId,
+            originSessionId: context.originSessionId,
+            permissions: [...context.permissions],
             signal: signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal,
             frame: (data) => {
               for (const listener of messages) listener(data, typeof data !== "string");

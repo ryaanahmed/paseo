@@ -4,6 +4,8 @@ import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-m
 import { AgentDirectory, type BackgroundVisibility } from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
 import type { ConnectedHosts } from "./connected-hosts/index.js";
+import type { HostLinkCredentials } from "./host-link-credentials.js";
+import { type PeerMessages, peerErrorCode, peerFailure } from "./agent/peer-messages.js";
 import {
   createWorkspaceBaseBranchService,
   type WorkspaceBaseBranchService,
@@ -500,6 +502,10 @@ type AgentMcpTransportFactory = () => Promise<unknown>;
 
 export interface SessionOptions {
   connectedHosts?: ConnectedHosts;
+  hostLinkCredentials?: HostLinkCredentials;
+  peerMessages?: PeerMessages;
+  /** The grant-bound origin server of a peer route; null for every other session. */
+  routeOriginServerId?: string | null;
   sourceId?: string;
   routed?: boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
@@ -773,6 +779,9 @@ function resolveAgentSubscriptionSnapshotIds(
 }
 
 export class Session {
+  private readonly peerMessages: PeerMessages | null;
+  private readonly hostLinkCredentials: HostLinkCredentials | null;
+  private readonly routeOriginServerId: string | null;
   private readonly connectedHostSession: ConnectedHostSession | null;
   private routed = false;
   isRouted(): boolean {
@@ -1001,6 +1010,10 @@ export class Session {
     this.clientCapabilities = parseClientCapabilities(clientCapabilities);
     this.sessionId = uuidv4();
     this.hostSourceId = hostSource(options);
+    const peerContext = resolveSessionPeerContext(options);
+    this.peerMessages = peerContext.peerMessages;
+    this.hostLinkCredentials = peerContext.hostLinkCredentials;
+    this.routeOriginServerId = peerContext.routeOriginServerId;
     this.connectedHostSession = createHostSession(options, this);
     this.onMessage = onMessage;
     this.onMessageToSource = onMessageToSource
@@ -2781,9 +2794,128 @@ export class Session {
     return undefined;
   }
 
+  private dispatchPeerOrHostMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    return (
+      this.dispatchHostLinkCredentialMessage(msg) ??
+      this.dispatchPeerMessage(msg) ??
+      this.connectedHostSession?.dispatch(msg)
+    );
+  }
+
+  private dispatchHostLinkCredentialMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (
+      msg.type !== "host-link.issue.request" &&
+      msg.type !== "host-link.list.request" &&
+      msg.type !== "host-link.revoke.request"
+    )
+      return;
+    const reply = this.delivery.operation(
+      (message) =>
+        (message.type === "host-link.issue.response" ||
+          message.type === "host-link.list.response" ||
+          message.type === "host-link.revoke.response" ||
+          message.type === "rpc_error") &&
+        message.payload.requestId === msg.requestId,
+      () => {},
+    );
+    return (async () => {
+      try {
+        if (!this.hostLinkCredentials) throw new Error("Host-link credentials are unavailable");
+        if (msg.type === "host-link.issue.request") {
+          const grant = await this.hostLinkCredentials.issue(msg.expectedOriginServerId);
+          reply.emit({
+            type: "host-link.issue.response",
+            payload: { requestId: msg.requestId, grantId: grant.id, token: grant.token },
+          });
+        } else if (msg.type === "host-link.list.request") {
+          const grants = await this.hostLinkCredentials.list();
+          reply.emit({
+            type: "host-link.list.response",
+            payload: { requestId: msg.requestId, grants },
+          });
+        } else {
+          const revoked = await this.hostLinkCredentials.revoke(msg.grantId);
+          reply.emit({
+            type: "host-link.revoke.response",
+            payload: { requestId: msg.requestId, revoked },
+          });
+        }
+      } catch (error) {
+        reply.emit({
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            code: "host_link_error",
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      } finally {
+        await reply.release();
+      }
+    })();
+  }
+
+  private dispatchPeerMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (msg.type !== "agent.peer.send.request" && msg.type !== "agent.peer.deliver.request") {
+      return;
+    }
+    const reply = this.delivery.operation(
+      (message) =>
+        (message.type === "agent.peer.send.response" ||
+          message.type === "agent.peer.deliver.response" ||
+          message.type === "rpc_error") &&
+        message.payload.requestId === msg.requestId,
+      () => {},
+    );
+    return (async () => {
+      try {
+        if (!this.peerMessages)
+          throw peerFailure(
+            "unsupported_capability",
+            "Peer messages are unavailable on this daemon",
+          );
+        if (msg.type === "agent.peer.send.request") {
+          if (this.isRouted())
+            throw peerFailure(
+              "permission_denied",
+              "A routed session cannot originate another host hop",
+            );
+          const receipt = await this.peerMessages.send(msg, {
+            sourceId: this.getHostSourceId(),
+            originSessionId: this.sessionId,
+          });
+          reply.emit({
+            type: "agent.peer.send.response",
+            payload: { ...receipt, requestId: msg.requestId },
+          });
+        } else {
+          const receipt = await this.peerMessages.deliver(msg, this.routeOriginServerId);
+          reply.emit({
+            type: "agent.peer.deliver.response",
+            payload: { ...receipt, requestId: msg.requestId },
+          });
+        }
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        reply.emit({
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            error: failure.message,
+            code: peerErrorCode(failure),
+          },
+        });
+      } finally {
+        await reply.release();
+      }
+    })();
+  }
+
   private async dispatchInboundMessage(msg: SessionInboundMessage, source?: object): Promise<void> {
     const promise =
-      this.connectedHostSession?.dispatch(msg) ??
+      this.dispatchPeerOrHostMessage(msg) ??
       this.dispatchSubscriptionMessage(msg, source) ??
       this.dispatchVoiceAndControlMessage(msg) ??
       this.dispatchAgentObservationMessage(msg, source) ??
@@ -10163,6 +10295,18 @@ function legacyWantsEvent(
     default:
       return true;
   }
+}
+
+function resolveSessionPeerContext(options: SessionOptions): {
+  peerMessages: PeerMessages | null;
+  hostLinkCredentials: HostLinkCredentials | null;
+  routeOriginServerId: string | null;
+} {
+  return {
+    peerMessages: options.peerMessages ?? null,
+    hostLinkCredentials: options.hostLinkCredentials ?? null,
+    routeOriginServerId: options.routeOriginServerId ?? null,
+  };
 }
 
 function createHostSession(options: SessionOptions, session: Session): ConnectedHostSession | null {

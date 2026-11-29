@@ -494,6 +494,16 @@ export interface PaseoAgentHandle {
 }
 
 export interface PaseoAgentActions {
+  /** Sends from an exact local agent through this daemon to a connected destination. */
+  peerSend(
+    input: Omit<
+      Extract<
+        import("@getpaseo/protocol/messages").SessionInboundMessage,
+        { type: "agent.peer.send.request" }
+      >,
+      "type" | "requestId"
+    >,
+  ): ReturnType<DaemonClient["sendPeerMessage"]>;
   supportsRuntimeRetirement(): boolean;
   list(options: PaseoAgentListOptions & { subscribe: {} }): Promise<
     PaseoAgentListResult & {
@@ -902,6 +912,7 @@ export function createPaseoApi(
       subscribe: listenWorkspaces,
     },
     agents: {
+      peerSend: (input) => daemonClient.sendPeerMessage(input),
       supportsRuntimeRetirement: () =>
         daemonClient.getLastServerInfoMessage()?.features?.agentRuntimeRetirement === true,
       list: listAgents,

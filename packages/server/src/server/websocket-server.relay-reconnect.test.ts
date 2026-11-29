@@ -130,7 +130,12 @@ vi.mock("./push/index.js", () => ({
 
 import { z } from "zod";
 import { VoiceAssistantWebSocketServer } from "./websocket-server";
-import { DAEMON_PERMISSIONS, parseServerInfoStatusPayload } from "./messages.js";
+import { parseServerInfoStatusPayload } from "./messages.js";
+import { OWNER_PERMISSIONS } from "./authorization/index.js";
+import type { HostLinkCredentials } from "./host-link-credentials.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { SpeechReadinessSnapshot } from "./speech/speech-runtime.js";
 
 interface WebSocketServerInternals {
@@ -256,6 +261,7 @@ function createServer(options?: {
   logger?: ReturnType<typeof createLogger>;
   startPaused?: boolean;
   auth?: { password: string; localCredential: () => string | null };
+  paseoHome?: string;
 }) {
   const speechReadiness = options?.speechReadiness ?? null;
   const daemonConfigStore = {
@@ -282,7 +288,7 @@ function createServer(options?: {
     }),
     createStub<AgentStorage>({}),
     createStub<DownloadTokenStore>({}),
-    "/tmp/paseo-test",
+    options?.paseoHome ?? "/tmp/paseo-test",
     createStub<DaemonConfigStore>(daemonConfigStore),
     null,
     { allowedOrigins: new Set(), startPaused: options?.startPaused },
@@ -845,7 +851,7 @@ describe("relay external socket reconnect behavior", () => {
     const hubInfo = parseServerInfoStatusPayload(hubEnvelope.message?.payload);
 
     expect(sessionMock.instances).toHaveLength(2);
-    expect(ownerInfo.permissions).toEqual(DAEMON_PERMISSIONS);
+    expect(ownerInfo.permissions).toEqual(OWNER_PERMISSIONS);
     expect(hubInfo?.permissions).toEqual(["hub.execute"]);
     await server.close();
   });
@@ -1162,7 +1168,11 @@ describe("relay external socket reconnect behavior", () => {
     expect(serverInfo.features?.["terminal-size-ownership"]).toBe(true);
     expect(serverInfo.features?.["terminal-grapheme-widths"]).toBe(true);
     expect(serverInfo.features?.agentTurnIdentity).toBeUndefined();
-    expect(serverInfo.permissions).toEqual(DAEMON_PERMISSIONS);
+    expect(serverInfo.features?.peerMessagesV1).toBe(true);
+    // Owner clients keep the original vocabulary; host-link rights stay with grant sessions.
+    expect(serverInfo.permissions).toEqual(OWNER_PERMISSIONS);
+    expect(serverInfo.permissions).not.toContain("host.link");
+    expect(serverInfo.permissions).not.toContain("peer.deliver");
     await server.close();
   });
 
@@ -1345,5 +1355,201 @@ describe("relay external socket reconnect behavior", () => {
     expect(new TextDecoder().decode(frame.payload ?? new Uint8Array())).toBe("ok");
 
     await server.close();
+  });
+});
+
+describe("host-link grant admission", () => {
+  const homes: string[] = [];
+  afterEach(async () => {
+    for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true });
+  });
+
+  async function grantServer() {
+    const home = await mkdtemp(path.join(os.tmpdir(), "paseo-host-link-"));
+    homes.push(home);
+    const server = createServer({ paseoHome: home });
+    const credentials = asInternals<{ hostLinkCredentials: HostLinkCredentials }>(
+      server,
+    ).hostLinkCredentials;
+    return { server, credentials };
+  }
+
+  function hostLinkHello(clientId: string, token: string) {
+    return JSON.stringify({
+      ...createHelloMessage(clientId, { capabilities: { [CLIENT_CAPS.ownedSubscriptions]: true } }),
+      auth: { kind: "hostLink", token },
+    });
+  }
+
+  function sessionRequest(message: Record<string, unknown>) {
+    return JSON.stringify({ type: "session", message });
+  }
+
+  function sentMessages(socket: MockSocket) {
+    return sentEnvelopes(socket).map((envelope) => envelope.message);
+  }
+
+  function rpcError(requestId: string) {
+    return expect.objectContaining({
+      type: "rpc_error",
+      payload: expect.objectContaining({ requestId, code: "permission_denied" }),
+    });
+  }
+
+  function openedRouteId(socket: MockSocket): string {
+    const opened = sentMessages(socket).find(
+      (message) => message?.type === "hosts.link.open.response",
+    );
+    return (opened?.payload as { routeId?: string } | undefined)?.routeId ?? "";
+  }
+
+  test("a grant admits a loopback link with link control only", async () => {
+    const { server, credentials } = await grantServer();
+    try {
+      const grant = await credentials.issue("srv_origin");
+      const socket = new MockSocket();
+      await asInternals<WebSocketServerInternals>(server).attachSocket(
+        socket,
+        createDirectRequest(),
+      );
+      socket.emit("message", hostLinkHello("origin-link", grant.token));
+      await vi.waitFor(() => expect(sentServerInfoEnvelopes(socket)).toHaveLength(1));
+      const info = parseServerInfoStatusPayload(
+        sentServerInfoEnvelopes(socket)[0]!.message?.payload,
+      );
+      expect(info?.permissions).toEqual(["host.link"]);
+      const session = sessionMock.instances.at(-1)!;
+      expect(session.args.sourceId).toBe(`host-link:${grant.id}`);
+      expect(session.args.routeOriginServerId).toBeNull();
+
+      // Ordinary operations are refused before the session sees them.
+      socket.emit("message", sessionRequest({ type: "fetch_agents_request", requestId: "r1" }));
+      await vi.waitFor(() => expect(sentMessages(socket)).toContainEqual(rpcError("r1")));
+      expect(session.handleMessage).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a channel on a grant link becomes a delivery-only session bound to the origin", async () => {
+    const { server, credentials } = await grantServer();
+    try {
+      const grant = await credentials.issue("srv_origin");
+      const socket = new MockSocket();
+      await asInternals<WebSocketServerInternals>(server).attachSocket(
+        socket,
+        createDirectRequest(),
+      );
+      socket.emit("message", hostLinkHello("origin-link", grant.token));
+      await vi.waitFor(() => expect(sentServerInfoEnvelopes(socket)).toHaveLength(1));
+
+      socket.emit(
+        "message",
+        sessionRequest({ type: "hosts.link.open.request", requestId: "open-1", channelId: "c1" }),
+      );
+      await vi.waitFor(() => expect(openedRouteId(socket)).not.toBe(""));
+      const routeId = openedRouteId(socket);
+      socket.emit(
+        "message",
+        sessionRequest({
+          type: "hosts.route.frame.request",
+          routeId,
+          binary: false,
+          data: JSON.stringify({ ...createHelloMessage("origin-peer"), routed: true }),
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(sessionMock.instances.at(-1)?.args.routeOriginServerId).toBe("srv_origin"),
+      );
+      const peer = sessionMock.instances.at(-1)!;
+      expect(peer.args.permissions).toEqual(["peer.deliver"]);
+
+      socket.emit("message", sessionRequest({ type: "hosts.route.close.request", routeId }));
+      await vi.waitFor(() =>
+        expect(sentMessages(socket)).toContainEqual(
+          expect.objectContaining({ type: "hosts.route.closed" }),
+        ),
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("an unknown token and an unencrypted external link are both refused", async () => {
+    const { server, credentials } = await grantServer();
+    try {
+      const grant = await credentials.issue("srv_origin");
+      const forged = new MockSocket();
+      await asInternals<WebSocketServerInternals>(server).attachSocket(
+        forged,
+        createDirectRequest(),
+      );
+      forged.emit("message", hostLinkHello("forged", "not-a-grant"));
+      await vi.waitFor(() => expect(forged.readyState).toBe(3));
+      expect(sentServerInfoEnvelopes(forged)).toHaveLength(0);
+
+      const relayed = new MockSocket();
+      await server.attachExternalSocket(relayed, { transport: "relay" });
+      relayed.emit("message", hostLinkHello("relayed", grant.token));
+      await vi.waitFor(() => expect(relayed.readyState).toBe(3));
+      expect(sentServerInfoEnvelopes(relayed)).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("revoking a grant closes its active link and refuses its token", async () => {
+    const { server, credentials } = await grantServer();
+    try {
+      const grant = await credentials.issue("srv_origin");
+      const socket = new MockSocket();
+      let closeCode: unknown = null;
+      socket.on("close", (code: unknown) => {
+        closeCode = code;
+      });
+      await asInternals<WebSocketServerInternals>(server).attachSocket(
+        socket,
+        createDirectRequest(),
+      );
+      socket.emit("message", hostLinkHello("origin-link", grant.token));
+      await vi.waitFor(() => expect(sentServerInfoEnvelopes(socket)).toHaveLength(1));
+
+      expect(await credentials.revoke(grant.id)).toBe(true);
+      expect(socket.readyState).toBe(3);
+      expect(closeCode).toBe(4401);
+      expect(await credentials.list()).toEqual([]);
+
+      const retry = new MockSocket();
+      await asInternals<WebSocketServerInternals>(server).attachSocket(
+        retry,
+        createDirectRequest(),
+      );
+      retry.emit("message", hostLinkHello("origin-link", grant.token));
+      await vi.waitFor(() => expect(retry.readyState).toBe(3));
+      expect(sentServerInfoEnvelopes(retry)).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("grant issuance is refused over an unencrypted external connection", async () => {
+    const { server } = await grantServer();
+    try {
+      const socket = new MockSocket();
+      await attachRelayAndHello({ server, socket, clientId: "relay-owner" });
+      const session = sessionMock.instances.at(-1)!;
+      socket.emit(
+        "message",
+        sessionRequest({
+          type: "host-link.issue.request",
+          requestId: "issue-1",
+          expectedOriginServerId: "srv_origin",
+        }),
+      );
+      await vi.waitFor(() => expect(sentMessages(socket)).toContainEqual(rpcError("issue-1")));
+      expect(session.handleMessage).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+    }
   });
 });

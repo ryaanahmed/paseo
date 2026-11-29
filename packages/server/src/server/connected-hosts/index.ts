@@ -1,8 +1,9 @@
 export { DaemonLinkEndpoint, VirtualHostSocket } from "./link.js";
 export { ConnectedHostSession } from "./session.js";
 import { randomUUID, createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rename, writeFile, rm, open } from "node:fs/promises";
+import { constants } from "node:fs";
+import { join, isAbsolute } from "node:path";
 import { z } from "zod";
 import {
   createHostClient,
@@ -34,8 +35,58 @@ export class HostError extends Error {
     super(message);
   }
 }
-const SavedSchema = HostSummarySchema.extend({ connection: z.string() });
+const SavedSchema = HostSummarySchema.extend({
+  connection: z.string(),
+  credentialFile: z.string().nullable().default(null),
+});
 type Saved = z.infer<typeof SavedSchema>;
+
+function validateHostUpdate(patch: HostUpdate, previous: Saved, actor: HostActor): void {
+  if (patch.credentialFile !== undefined && !actor.manageSources)
+    throw new HostError("permission_denied", "Host-link credentials require access management");
+  if (previous.credentialFile && patch.connection !== undefined && !actor.manageSources)
+    throw new HostError(
+      "permission_denied",
+      "Replacing a host-link destination requires access management",
+    );
+  if (
+    (patch.connection !== undefined ||
+      patch.credentialFile !== undefined ||
+      patch.metadata !== undefined ||
+      patch.replaceIdentity) &&
+    actor.sourceId !== previous.source.id &&
+    !actor.manageSources
+  )
+    throw new HostError(
+      "permission_denied",
+      "Only the source or access manager can replace its connection and metadata",
+    );
+  if (patch.replaceIdentity && patch.connection === undefined)
+    throw new HostError(
+      "invalid_connection",
+      "Identity replacement requires a replacement connection",
+    );
+}
+
+/** Reads a grant token from a private regular file owned by the daemon user. */
+async function readHostLinkCredential(path: string): Promise<string> {
+  if (!isAbsolute(path)) throw new Error("Host-link credential path must be absolute");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const metadata = await file.stat();
+    if (
+      !metadata.isFile() ||
+      (metadata.mode & 0o077) !== 0 ||
+      (process.getuid && metadata.uid !== process.getuid())
+    )
+      throw new Error("Host-link credential file must be a private regular file (mode 600)");
+    const token = (await file.readFile("utf8")).trim();
+    if (!token) throw new Error("Host-link credential file is empty");
+    return token;
+  } finally {
+    await file.close();
+  }
+}
 export interface HostActor {
   sourceId: string;
   manageSources: boolean;
@@ -83,11 +134,14 @@ export class ConnectedHosts {
       this.start(row);
     }
   }
-  async list(): Promise<HostDirectory> {
+  /** Peer-only registrations stay out of viewing discovery unless explicitly requested. */
+  async list(options: { includePeerHosts?: boolean } = {}): Promise<HostDirectory> {
     await this.ready;
     return {
       self: { ...this.self },
-      hosts: this.rows.map(({ connection: _secret, ...row }) => structuredClone(row)),
+      hosts: this.rows
+        .filter((row) => options.includePeerHosts || !row.credentialFile)
+        .map((row) => this.summary(row)),
     };
   }
   observe(changed: () => void): () => void {
@@ -117,12 +171,14 @@ export class ConnectedHosts {
     return result;
   }
   private summary(row: Saved): HostSummary {
-    const { connection: _secret, ...summary } = row;
+    const { connection: _secret, credentialFile: _credentialFile, ...summary } = row;
     return structuredClone(summary);
   }
   add(input: HostAdd, actor: HostActor): Promise<HostSummary> {
     return this.mutate(async () => {
       input = HostAddSchema.parse(input);
+      if (input.credentialFile && !actor.manageSources)
+        throw new HostError("permission_denied", "Host-link credentials require access management");
       const target = parseHostTarget(input.connection);
       const source = { id: actor.sourceId, key: input.sourceKey ?? randomUUID() };
       const existing = this.rows.find(
@@ -131,6 +187,7 @@ export class ConnectedHosts {
       if (existing) {
         if (
           existing.connection === input.connection &&
+          existing.credentialFile === (input.credentialFile ?? null) &&
           existing.label === (input.label ?? null) &&
           JSON.stringify(Object.entries(existing.metadata).sort()) ===
             JSON.stringify(Object.entries(input.metadata ?? {}).sort())
@@ -147,6 +204,7 @@ export class ConnectedHosts {
         registrationId: `hst_${randomUUID()}`,
         serverId: null,
         connection: input.connection,
+        credentialFile: input.credentialFile ?? null,
         label: input.label ?? null,
         metadata: input.metadata ?? {},
         source,
@@ -168,20 +226,7 @@ export class ConnectedHosts {
     return this.mutate(async () => {
       patch = HostUpdateSchema.parse(patch);
       const previous = this.require(id);
-      if (
-        (patch.connection !== undefined || patch.metadata !== undefined || patch.replaceIdentity) &&
-        actor.sourceId !== previous.source.id &&
-        !actor.manageSources
-      )
-        throw new HostError(
-          "permission_denied",
-          "Only the source or access manager can replace its connection and metadata",
-        );
-      if (patch.replaceIdentity && patch.connection === undefined)
-        throw new HostError(
-          "invalid_connection",
-          "Identity replacement requires a replacement connection",
-        );
+      validateHostUpdate(patch, previous, actor);
       const row: Saved = {
         ...previous,
         ...(patch.label !== undefined ? { label: patch.label } : {}),
@@ -192,9 +237,13 @@ export class ConnectedHosts {
         row.connection = patch.connection;
         row.targetDescription = parseHostTarget(patch.connection).description;
       }
+      if (patch.credentialFile !== undefined) row.credentialFile = patch.credentialFile;
       if (patch.replaceIdentity) row.serverId = null;
       const restart =
-        patch.connection !== undefined || patch.enabled !== undefined || patch.replaceIdentity;
+        patch.connection !== undefined ||
+        patch.credentialFile !== undefined ||
+        patch.enabled !== undefined ||
+        patch.replaceIdentity;
       if (restart) {
         row.status = row.enabled ? "connecting" : "disabled";
         row.error = null;
@@ -254,6 +303,9 @@ export class ConnectedHosts {
       clientId: `host-link-${this.self.serverId}-${row.registrationId}`,
       connectTimeoutMs: 10000,
       transportFactory: transports,
+      ...(row.credentialFile
+        ? { hostLinkCredential: () => readHostLinkCredential(row.credentialFile!) }
+        : {}),
     });
     const live: Live = {
       client,
@@ -378,6 +430,7 @@ export class ConnectedHosts {
     return retry;
   }
   async openRoute(input: {
+    purpose: "client" | "agent";
     serverId: string;
     scopeId: string;
     sourceId: string;
@@ -390,6 +443,13 @@ export class ConnectedHosts {
     await this.ready;
     const row = this.rows.find((entry) => entry.serverId === input.serverId);
     if (!row) throw new HostError("host_unknown", `Unknown host ${input.serverId}`, input.serverId);
+    // Peer grants cannot supply the workspace access expected by viewing clients.
+    if (row.credentialFile && input.purpose === "client")
+      throw new HostError(
+        "permission_denied",
+        "This host registration supports peer messages only",
+        input.serverId,
+      );
     if (!row.enabled)
       throw new HostError(
         "host_disabled",

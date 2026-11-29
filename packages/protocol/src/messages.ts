@@ -179,6 +179,8 @@ export const DAEMON_PERMISSIONS = [
   "workspace.manage",
   "automation.manage",
   "hub.execute",
+  "host.link",
+  "peer.deliver",
 ] as const;
 export const DaemonPermissionSchema = z.enum(DAEMON_PERMISSIONS);
 export type DaemonPermission = z.infer<typeof DaemonPermissionSchema>;
@@ -1591,6 +1593,45 @@ export const SendAgentMessageRequestSchema = z.object({
   attachments: AgentAttachmentsSchema,
 });
 
+// Peer messages keep the running fork's turn behaviors so older origins stay compatible.
+const PeerActiveTurnBehaviorSchema = z.enum(["interrupt", "steer", "reject", "queue"]);
+
+const PeerReplyAddressSchema = z.object({
+  serverId: z.string().min(1),
+  agentId: z.string().min(1),
+  messageId: z.string().min(1),
+});
+
+export const AgentPeerSendRequestSchema = z.object({
+  type: z.literal("agent.peer.send.request"),
+  requestId: z.string(),
+  senderAgentId: z.string().min(1),
+  serverId: z.string().min(1),
+  recipientAgentId: z.string().min(1),
+  text: z.string(),
+  clientMessageId: z.string().min(1),
+  activeTurnBehavior: PeerActiveTurnBehaviorSchema.optional(),
+  sessionMode: z.string().optional(),
+  images: z.array(ImageAttachmentSchema).optional(),
+  attachments: AgentAttachmentsSchema,
+});
+
+export const AgentPeerDeliverRequestSchema = z.object({
+  type: z.literal("agent.peer.deliver.request"),
+  requestId: z.string(),
+  originServerId: z.string().min(1),
+  senderAgentId: z.string().min(1),
+  senderTitle: z.string().min(1).optional(),
+  recipientAgentId: z.string().min(1),
+  text: z.string(),
+  clientMessageId: z.string().min(1),
+  replyTo: PeerReplyAddressSchema,
+  activeTurnBehavior: PeerActiveTurnBehaviorSchema.optional(),
+  sessionMode: z.string().optional(),
+  images: z.array(ImageAttachmentSchema).optional(),
+  attachments: AgentAttachmentsSchema,
+});
+
 export const WaitForFinishRequestSchema = z.object({
   type: z.literal("wait_for_finish_request"),
   requestId: z.string(),
@@ -1615,6 +1656,21 @@ export const DaemonGetStatusRequestSchema = z.object({
 export const DaemonGetPairingOfferRequestSchema = z.object({
   type: z.literal("daemon.get_pairing_offer.request"),
   requestId: z.string(),
+});
+
+export const HostLinkIssueRequestSchema = z.object({
+  type: z.literal("host-link.issue.request"),
+  requestId: z.string(),
+  expectedOriginServerId: z.string().min(1).max(256),
+});
+export const HostLinkListRequestSchema = z.object({
+  type: z.literal("host-link.list.request"),
+  requestId: z.string(),
+});
+export const HostLinkRevokeRequestSchema = z.object({
+  type: z.literal("host-link.revoke.request"),
+  requestId: z.string(),
+  grantId: z.string(),
 });
 
 export const DaemonConfigReloadRequestSchema = z.object({
@@ -3707,11 +3763,16 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceArchiveUndoRequestSchema,
   SetVoiceModeMessageSchema,
   SendAgentMessageRequestSchema,
+  AgentPeerSendRequestSchema,
+  AgentPeerDeliverRequestSchema,
   WaitForFinishRequestSchema,
   DaemonGetStatusRequestSchema,
   DaemonTailscaleSetRequestSchema,
   DaemonGetPairingOfferRequestSchema,
   DaemonConfigReloadRequestSchema,
+  HostLinkIssueRequestSchema,
+  HostLinkListRequestSchema,
+  HostLinkRevokeRequestSchema,
   HubManagementDaemonConnectRequestSchema,
   HubManagementDaemonGetStatusRequestSchema,
   HubManagementDaemonDisconnectRequestSchema,
@@ -4091,6 +4152,7 @@ export const ServerInfoStatusPayloadSchema = z
         providersSnapshot: z.boolean().optional(),
         connectedHosts: z.boolean().optional(),
         hostMultiplexing: z.boolean().optional(),
+        peerMessagesV1: z.boolean().optional(),
         // COMPAT(usageSetting): added in v0.14, remove after 2027-05-01.
         usageSetting: z.boolean().optional(),
         usageSources: z.boolean().optional(),
@@ -5704,6 +5766,24 @@ export const SendAgentMessageResponseMessageSchema = z.object({
   }),
 });
 
+const PeerReceiptSchema = z.object({
+  requestId: z.string(),
+  serverId: z.string().min(1),
+  recipientAgentId: z.string().min(1),
+  clientMessageId: z.string().min(1),
+  queued: z.boolean(),
+});
+
+export const AgentPeerSendResponseSchema = z.object({
+  type: z.literal("agent.peer.send.response"),
+  payload: PeerReceiptSchema,
+});
+
+export const AgentPeerDeliverResponseSchema = z.object({
+  type: z.literal("agent.peer.deliver.response"),
+  payload: PeerReceiptSchema,
+});
+
 export const WaitForFinishResponseMessageSchema = z.object({
   type: z.literal("wait_for_finish_response"),
   payload: z.object({
@@ -5847,6 +5927,22 @@ export const DaemonGetPairingOfferResponseSchema = z.object({
       relayEnabled: z.boolean(),
     })
     .passthrough(),
+});
+
+export const HostLinkIssueResponseSchema = z.object({
+  type: z.literal("host-link.issue.response"),
+  payload: z.object({ requestId: z.string(), grantId: z.string(), token: z.string() }),
+});
+export const HostLinkListResponseSchema = z.object({
+  type: z.literal("host-link.list.response"),
+  payload: z.object({
+    requestId: z.string(),
+    grants: z.array(z.object({ id: z.string(), expectedOriginServerId: z.string() })),
+  }),
+});
+export const HostLinkRevokeResponseSchema = z.object({
+  type: z.literal("host-link.revoke.response"),
+  payload: z.object({ requestId: z.string(), revoked: z.boolean() }),
 });
 
 export const DaemonConfigReloadResponseSchema = z.object({
@@ -8025,11 +8121,16 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceClearAttentionResponseSchema,
   WorkspaceMarkUnreadResponseSchema,
   SendAgentMessageResponseMessageSchema,
+  AgentPeerSendResponseSchema,
+  AgentPeerDeliverResponseSchema,
   SetVoiceModeResponseMessageSchema,
   DaemonGetStatusResponseSchema,
   DaemonTailscaleSetResponseSchema,
   DaemonGetPairingOfferResponseSchema,
   DaemonConfigReloadResponseSchema,
+  HostLinkIssueResponseSchema,
+  HostLinkListResponseSchema,
+  HostLinkRevokeResponseSchema,
   HubManagementDaemonConnectResponseSchema,
   HubManagementDaemonGetStatusResponseSchema,
   HubManagementDaemonDisconnectResponseSchema,
@@ -8698,6 +8799,7 @@ export const WSHelloMessageSchema = z.object({
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("password"), password: z.string() }),
       z.object({ kind: z.literal("localCredential"), token: z.string() }),
+      z.object({ kind: z.literal("hostLink"), token: z.string() }),
     ])
     .optional(),
   appVersion: z.string().optional(),

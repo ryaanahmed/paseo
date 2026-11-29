@@ -35,15 +35,23 @@ function outboundMessage(type: SessionOutboundMessage["type"]): SessionOutboundM
 }
 
 describe("SessionAuthorization", () => {
-  test("owner authority covers every session operation", () => {
+  test("owner authority covers ordinary operations and excludes peer-only delivery", () => {
     const authorization = new SessionAuthorization(OWNER_PERMISSIONS);
 
     expect(
-      inboundOperationTypes().every((type) => authorization.allowsInbound(inboundMessage(type))),
+      inboundOperationTypes()
+        .filter((type) => type !== "agent.peer.deliver.request")
+        .every((type) => authorization.allowsInbound(inboundMessage(type))),
     ).toBe(true);
     expect(
-      outboundOperationTypes().every((type) => authorization.allowsOutbound(outboundMessage(type))),
+      outboundOperationTypes()
+        .filter((type) => type !== "agent.peer.deliver.response")
+        .every((type) => authorization.allowsOutbound(outboundMessage(type))),
     ).toBe(true);
+    expect(authorization.allowsInbound(inboundMessage("agent.peer.deliver.request"))).toBe(false);
+    expect(authorization.allowsOutbound(outboundMessage("agent.peer.deliver.response"))).toBe(
+      false,
+    );
   });
 
   test("semantic permissions authorize operations instead of RPC namespaces", () => {

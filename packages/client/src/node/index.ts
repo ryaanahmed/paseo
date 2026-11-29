@@ -209,6 +209,17 @@ export function createHostClient(
 ): DaemonClient {
   const target = parseHostTarget(connection);
   const { webSocketAgent, transportFactory, ...clientConfig } = config;
+  // A grant token travels only over SSH, WSS or loopback, never with a password or relay.
+  if (config.hostLinkCredential) {
+    if (target.password) throw new Error("Host-link credentials cannot use a password connection");
+    if (target.kind === "socket" && target.offer)
+      throw new Error("Relay host links are unavailable; use SSH, WSS, or loopback");
+    if (target.kind === "socket" && !target.socketPath && !target.url.startsWith("wss://")) {
+      const hostname = new URL(target.url).hostname;
+      if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(hostname))
+        throw new Error("Host-link credentials require encrypted transport or loopback");
+    }
+  }
   return new DaemonClient({
     ...clientConfig,
     url: "ws://host-connector/ws",

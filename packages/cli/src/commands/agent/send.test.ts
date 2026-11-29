@@ -12,6 +12,8 @@ const client = {
     agent: { id: input.agentId === sender ? sender : recipient },
   })),
   sendAgentMessage: vi.fn(),
+  sendPeerMessage: vi.fn(),
+  getLastServerInfoMessage: vi.fn(() => ({ serverId: "srv_local" })),
   waitForFinish: vi.fn(),
   getAgentExecution: vi.fn(),
   close: vi.fn(async () => undefined),
@@ -24,6 +26,13 @@ beforeEach(() => {
   vi.stubEnv("PASEO_AGENT_ID", sender);
   client.sendAgentMessage.mockResolvedValue({ deliveryStatus: "queued" });
   client.waitForFinish.mockResolvedValue({ status: "idle", final: { id: recipient } });
+  client.sendPeerMessage.mockImplementation(async (input: Record<string, unknown>) => ({
+    requestId: "destination-request",
+    serverId: input.serverId,
+    recipientAgentId: input.recipientAgentId,
+    clientMessageId: input.clientMessageId,
+    queued: input.activeTurnBehavior === "queue",
+  }));
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -108,4 +117,52 @@ test("a lost acknowledgement preserves the submitted ID and reports an unknown o
     data: { agentId: recipient, messageId: "stable-id", status: "unknown" },
   });
   expect(client.sendAgentMessage).toHaveBeenCalledOnce();
+});
+
+test("--server sends a remote peer message through the local daemon and returns its receipt", async () => {
+  const result = await send("--server", "srv_remote", "--steer", "--message-id", "stable-id");
+
+  expect(client.sendPeerMessage).toHaveBeenCalledExactlyOnceWith({
+    senderAgentId: sender,
+    serverId: "srv_remote",
+    recipientAgentId: "recipient",
+    text: "prompt",
+    clientMessageId: "stable-id",
+    activeTurnBehavior: "steer",
+    images: undefined,
+  });
+  expect(client.sendAgentMessage).not.toHaveBeenCalled();
+  expect(result.data).toEqual({
+    agentId: "recipient",
+    messageId: "stable-id",
+    status: "sent",
+    message: "Message accepted; not waiting for completion",
+  });
+});
+
+test("--server queues by default and refuses to wait on a remote destination", async () => {
+  await expect(send("--server", "srv_remote")).resolves.toMatchObject({
+    data: { status: "queued" },
+  });
+  await expect(send("--server", "srv_remote", "--wait")).rejects.toMatchObject({
+    code: "REMOTE_WAIT_UNAVAILABLE",
+  });
+  expect(client.sendPeerMessage).toHaveBeenCalledOnce();
+});
+
+test("--server naming this daemon keeps the local agent send", async () => {
+  await send("--server", "srv_local", "--message-id", "stable-id");
+  expect(client.sendPeerMessage).not.toHaveBeenCalled();
+  expect(client.sendAgentMessage).toHaveBeenCalledOnce();
+});
+
+test("--server needs an agent sender and cannot combine with --as-user", async () => {
+  await expect(send("--server", "srv_remote", "--as-user")).rejects.toMatchObject({
+    code: "TARGET_AMBIGUOUS",
+  });
+  vi.stubEnv("PASEO_AGENT_ID", "");
+  await expect(send("--server", "srv_remote")).rejects.toMatchObject({
+    code: "PEER_SENDER_REQUIRED",
+  });
+  expect(client.sendPeerMessage).not.toHaveBeenCalled();
 });

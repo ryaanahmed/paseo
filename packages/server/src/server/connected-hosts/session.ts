@@ -145,10 +145,13 @@ export class ConnectedHostSession {
     }
   }
   private async list(message: HostRequest<"hosts.list.request">): Promise<void> {
+    if (message.includePeerHosts && !this.permissions().includes("access.manage"))
+      throw new HostError("permission_denied", "Listing peer hosts requires access management");
+    const options = { includePeerHosts: message.includePeerHosts };
     if (!message.observe) {
       this.emit({
         type: "hosts.list.response",
-        payload: { requestId: message.requestId, directory: await this.hosts.list() },
+        payload: { requestId: message.requestId, directory: await this.hosts.list(options) },
       });
       return;
     }
@@ -157,8 +160,13 @@ export class ConnectedHostSession {
     try {
       stop = this.hosts.observe(() => {
         void this.hosts
-          .list()
+          .list(options)
           .then((directory) => {
+            // A revoked access grant ends a peer-inclusive observation.
+            if (message.includePeerHosts && !this.permissions().includes("access.manage")) {
+              void owner.release();
+              return;
+            }
             owner.emit({ type: "hosts.changed", payload: { subscriptionId: owner.id, directory } });
             return undefined;
           })
@@ -169,7 +177,7 @@ export class ConnectedHostSession {
         payload: {
           requestId: message.requestId,
           subscriptionId: owner.id,
-          directory: await this.hosts.list(),
+          directory: await this.hosts.list(options),
         },
       });
     } catch (error) {
@@ -203,6 +211,7 @@ export class ConnectedHostSession {
     });
     try {
       const route = await this.hosts.openRoute({
+        purpose: "client",
         serverId: message.serverId,
         scopeId: message.scopeId,
         sourceId: this.actor.sourceId,

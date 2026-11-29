@@ -18,6 +18,14 @@ const sourceSchema = z.discriminatedUnion("kind", [
     agentId: agentIdSchema,
     serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
+    // A peer message names the origin address that a reply should go to.
+    replyTo: z
+      .object({
+        serverId: z.string().min(1),
+        agentId: z.string().min(1),
+        messageId: z.string().min(1),
+      })
+      .optional(),
   }),
   z.object({
     kind: z.literal("agent-notification"),
@@ -81,8 +89,12 @@ export function formatAgentMessage(message: AgentMessage): string {
     : 'kind="user-message"';
   const server = source?.serverId ? ` source-server-id="${escapeXml(source.serverId)}"` : "";
   const title = source?.title ? ` source-agent-title="${escapeXml(source.title)}"` : "";
+  const reply =
+    source?.kind === "agent-message" && source.replyTo
+      ? ` reply-server-id="${escapeXml(source.replyTo.serverId)}" reply-agent-id="${escapeXml(source.replyTo.agentId)}" reply-message-id="${escapeXml(source.replyTo.messageId)}"`
+      : "";
   const event = source?.kind === "agent-notification" ? ` event="${source.event}"` : "";
-  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${server}${title}${event}>\n${escapeXml(message.text)}\n</paseo-system>`;
+  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${server}${title}${reply}${event}>\n${escapeXml(message.text)}\n</paseo-system>`;
 }
 
 export function parseAgentMessage(text: string): AgentMessage | null {
@@ -111,6 +123,16 @@ export function parseAgentMessage(text: string): AgentMessage | null {
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
     url: attributes.get("source-url"),
+    replyTo:
+      attributes.has("reply-server-id") ||
+      attributes.has("reply-agent-id") ||
+      attributes.has("reply-message-id")
+        ? {
+            serverId: attributes.get("reply-server-id"),
+            agentId: attributes.get("reply-agent-id"),
+            messageId: attributes.get("reply-message-id"),
+          }
+        : undefined,
   });
   if (!source.success) return null;
   return { id, source: source.data, text: body };

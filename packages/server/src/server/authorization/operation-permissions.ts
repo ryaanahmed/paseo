@@ -7,6 +7,11 @@ export type PermissionRequirement = DaemonPermission | readonly DaemonPermission
 
 const INBOUND_PERMISSION = {
   "hosts.list.request": "daemon.read",
+  "host-link.issue.request": "access.manage",
+  "host-link.list.request": "access.manage",
+  "host-link.revoke.request": "access.manage",
+  "agent.peer.send.request": "workspace.write",
+  "agent.peer.deliver.request": "peer.deliver",
   "hosts.add.request": "tunnel.manage",
   "hosts.update.request": "tunnel.manage",
   "hosts.remove.request": "tunnel.manage",
@@ -254,6 +259,11 @@ const INBOUND_PERMISSION = {
 
 const OUTBOUND_PERMISSION = {
   "hosts.list.response": "daemon.read",
+  "host-link.issue.response": "access.manage",
+  "host-link.list.response": "access.manage",
+  "host-link.revoke.response": "access.manage",
+  "agent.peer.send.response": "workspace.write",
+  "agent.peer.deliver.response": "peer.deliver",
   "hosts.changed": "daemon.read",
   "hosts.add.response": "tunnel.manage",
   "hosts.update.response": "tunnel.manage",

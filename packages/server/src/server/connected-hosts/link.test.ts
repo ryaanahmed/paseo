@@ -8,10 +8,11 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).toReversed()) await close();
 });
 
-async function link() {
+async function link(peerOrigin: string | null = null) {
   const source = {};
   const messages: SessionOutboundMessage[] = [];
   const sockets: VirtualHostSocket[] = [];
+  const admissions: { permissions: readonly string[]; originServerId: string | null }[] = [];
   const delivery = new SessionDelivery((_source, message) => {
     messages.push(message);
   });
@@ -19,11 +20,13 @@ async function link() {
   const endpoint = new DaemonLinkEndpoint({
     identity: "physical",
     permissions: () => ["daemon.read"],
+    peerOriginServerId: () => peerOrigin,
     routed: () => false,
     bufferedAmount: () => 0,
     delivery,
-    admit: async (socket) => {
+    admit: async (socket, permissions, originServerId) => {
       sockets.push(socket);
+      admissions.push({ permissions, originServerId });
     },
   });
   cleanup.push(async () => {
@@ -56,8 +59,36 @@ async function link() {
     messages
       .filter((message) => message.type === "hosts.route.frame")
       .map((message) => message.payload.data);
-  return { open, ack, frames };
+  return { open, ack, frames, admissions };
 }
+
+test("a peer link admits channels for delivery only and drops producer authority", async () => {
+  const host = await link("srv_origin");
+  const channel = await host.open("peer", false);
+  expect(host.admissions).toEqual([
+    { permissions: ["peer.deliver"], originServerId: "srv_origin" },
+  ]);
+  const received: string[] = [];
+  channel.socket.on("message", (data: string | Buffer) => received.push(String(data)));
+  channel.socket.feed(
+    JSON.stringify({
+      type: "hello",
+      clientId: "origin-client",
+      auth: { kind: "password", password: "secret" },
+      producer: { serverId: "srv_other", sourceId: "owner" },
+    }),
+  );
+  const hello = JSON.parse(received[0]!);
+  expect(hello).toMatchObject({ type: "hello", routed: true });
+  expect(hello.auth).toBeUndefined();
+  expect(hello.producer).toBeUndefined();
+});
+
+test("an owner link keeps its authority ceiling for each channel", async () => {
+  const host = await link();
+  await host.open("owner", false);
+  expect(host.admissions).toEqual([{ permissions: ["daemon.read"], originServerId: null }]);
+});
 
 test("a channel waits for forwarding acknowledgments while its sibling keeps sending", async () => {
   const host = await link();

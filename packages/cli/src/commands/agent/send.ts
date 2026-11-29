@@ -45,6 +45,7 @@ export interface AgentSendOptions extends CommandOptions {
   queue?: boolean;
   messageId?: string;
   asUser?: boolean;
+  server?: string;
   image?: string[];
   prompt?: string;
   promptFile?: string;
@@ -73,7 +74,8 @@ export function addSendOptions(cmd: Command): Command {
     )
     .option("--message-id <id>", "Stable message ID for receipt reconciliation")
     .option("--as-user", "Send a human message without agent provenance")
-    .option("--wait", "Wait for the accepted message to finish")
+    .option("--server <id>", "Connected destination server ID (defaults to this daemon)")
+    .option("--wait", "Wait for a local message to finish; unavailable for remote peer sends")
     .option("--no-wait", "Return after acceptance (agent default)");
 }
 
@@ -286,6 +288,12 @@ function getAgentSender(options: AgentSendOptions): string | undefined {
       message: "--message-id must be nonempty",
     } satisfies CommandError;
   }
+  if (options.asUser && options.server) {
+    throw {
+      code: "TARGET_AMBIGUOUS",
+      message: "--server selects a peer destination; use --host for an explicit human target.",
+    } satisfies CommandError;
+  }
   if (options.asUser) {
     if (resolveDeliveryBehavior(options) === "queue") {
       throw {
@@ -311,17 +319,21 @@ function getAgentSender(options: AgentSendOptions): string | undefined {
   return sender;
 }
 
-async function resolveSendRecipient(
-  client: ConnectedClient,
-  id: string,
-  sender?: string,
-): Promise<string> {
-  if (sender && (await client.fetchAgent({ agentId: sender }))?.agent.id !== sender) {
+async function requireLocalSender(client: ConnectedClient, sender: string): Promise<void> {
+  if ((await client.fetchAgent({ agentId: sender }))?.agent.id !== sender) {
     throw {
       code: "SEND_REJECTED",
       message: `Local sender agent not found: ${sender}`,
     } satisfies CommandError;
   }
+}
+
+async function resolveSendRecipient(
+  client: ConnectedClient,
+  id: string,
+  sender?: string,
+): Promise<string> {
+  if (sender) await requireLocalSender(client, sender);
   const recipient = await client.fetchAgent({ agentId: id });
   if (!recipient) {
     throw { code: "SEND_REJECTED", message: `Agent not found: ${id}` } satisfies CommandError;
@@ -405,6 +417,43 @@ async function submitLocalMessage(input: {
   }
 }
 
+/** A remote peer send returns the destination's acceptance receipt; completion is not observable. */
+async function submitRemotePeerMessage(input: {
+  client: ConnectedClient;
+  serverId: string;
+  recipientAgentId: string;
+  prompt: string;
+  images: Awaited<ReturnType<typeof readImageFiles>> | undefined;
+  messageId: string;
+  sourceAgentId: string;
+  behavior: AgentActiveTurnBehavior;
+}): Promise<AgentSendResult> {
+  const { client, recipientAgentId, messageId } = input;
+  try {
+    const receipt = await client.sendPeerMessage({
+      senderAgentId: input.sourceAgentId,
+      serverId: input.serverId,
+      recipientAgentId,
+      text: input.prompt,
+      clientMessageId: messageId,
+      activeTurnBehavior: input.behavior,
+      images: input.images,
+    });
+    return buildAcceptedSendResult({
+      agentId: receipt.recipientAgentId,
+      messageId,
+      queued: receipt.queued,
+    });
+  } catch (error) {
+    if (isUnknownAdmission(error)) return unknownReceipt(recipientAgentId, messageId, error, false);
+    throw {
+      code: "SEND_REJECTED",
+      message: error instanceof Error ? error.message : String(error),
+      details: { agentId: recipientAgentId, messageId },
+    } satisfies CommandError;
+  }
+}
+
 export async function runSendCommand(
   agentIdArg: string,
   prompt: string | undefined,
@@ -423,12 +472,32 @@ export async function runSendCommand(
   const images = options.image?.length ? await readImageFiles(options.image) : undefined;
   const client = await connectToDaemon({ target: options.daemonTarget });
   try {
-    const agentId = await resolveSendRecipient(client, agentIdArg, sourceAgentId);
     // Commander also supplies defaults to a negated boolean flag.
-    const wait =
-      command.getOptionValueSource("wait") === "cli"
-        ? options.wait === true
-        : Boolean(options.asUser);
+    const waitRequested = command.getOptionValueSource("wait") === "cli";
+    const wait = waitRequested ? options.wait === true : Boolean(options.asUser);
+    const localServerId = client.getLastServerInfoMessage()?.serverId;
+    if (sourceAgentId && options.server && options.server !== localServerId) {
+      if (wait) {
+        throw {
+          code: "REMOTE_WAIT_UNAVAILABLE",
+          message:
+            "Remote peer completion cannot be observed with this host link. Omit --wait to receive an acceptance receipt.",
+        } satisfies CommandError;
+      }
+      await requireLocalSender(client, sourceAgentId);
+      const data = await submitRemotePeerMessage({
+        client,
+        serverId: options.server,
+        recipientAgentId: agentIdArg.trim(),
+        prompt: promptInput,
+        images,
+        messageId: options.messageId ?? randomUUID(),
+        sourceAgentId,
+        behavior: resolveDeliveryBehavior(options),
+      });
+      return { type: "single", data, schema: agentSendSchema };
+    }
+    const agentId = await resolveSendRecipient(client, agentIdArg, sourceAgentId);
     const data = await submitLocalMessage({
       client,
       agentId,

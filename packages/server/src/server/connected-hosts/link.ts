@@ -73,10 +73,16 @@ export class DaemonLinkEndpoint {
     private readonly parent: {
       identity: string;
       permissions(): readonly DaemonPermission[];
+      /** The grant-bound origin of a peer link, or null for an owner link. */
+      peerOriginServerId(): string | null;
       routed(): boolean;
       bufferedAmount(): number | null;
       delivery: SessionDelivery;
-      admit(socket: VirtualHostSocket, permissions: readonly DaemonPermission[]): Promise<void>;
+      admit(
+        socket: VirtualHostSocket,
+        permissions: readonly DaemonPermission[],
+        originServerId: string | null,
+      ): Promise<void>;
     },
   ) {}
   handles(message: SessionInboundMessage): boolean {
@@ -88,6 +94,10 @@ export class DaemonLinkEndpoint {
         ((!!message.routeId && this.channels.has(message.routeId)) ||
           [...this.channels.values()].some((channel) => channel.scopeId === message.scopeId)))
     );
+  }
+  /** A peer link's channels may only deliver peer messages. */
+  private channelCeiling(originServerId: string | null): DaemonPermission[] {
+    return originServerId ? ["peer.deliver"] : [...this.parent.permissions()];
   }
   async dispatch(message: SessionInboundMessage): Promise<void> {
     if (message.type === "hosts.link.ack.request") {
@@ -131,7 +141,8 @@ export class DaemonLinkEndpoint {
       });
       const id = owner.id;
       // Capture actual authenticated authority. The caller hello can only reduce it.
-      const ceiling = [...this.parent.permissions()];
+      const originServerId = this.parent.peerOriginServerId();
+      const ceiling = this.channelCeiling(originServerId);
       socket = new VirtualHostSocket(
         async (data) => {
           const output: SessionOutboundMessage | null =
@@ -192,6 +203,7 @@ export class DaemonLinkEndpoint {
           return JSON.stringify({
             ...hello,
             auth: undefined,
+            producer: originServerId ? undefined : hello.producer,
             routed: true,
             clientId: `link-${createHash("sha256")
               .update(JSON.stringify([this.parent.identity, hello.clientId]))
@@ -201,7 +213,7 @@ export class DaemonLinkEndpoint {
       );
       this.channels.set(id, { scopeId: message.channelId, socket, flowControl });
       try {
-        await this.parent.admit(socket, ceiling);
+        await this.parent.admit(socket, ceiling, originServerId);
         if (this.closed || socket.readyState !== 1) {
           socket.close();
           return;

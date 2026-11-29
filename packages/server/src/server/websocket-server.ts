@@ -12,6 +12,8 @@ import {
   waitForAgentRunStartWithTimeout,
 } from "./agent/agent-prompt.js";
 import { createToolHosts } from "./agent/host-operations/index.js";
+import { PeerMessages, type PeerReceipt, type PeerSend } from "./agent/peer-messages.js";
+import { HostLinkCredentials } from "./host-link-credentials.js";
 import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
@@ -47,6 +49,7 @@ import {
 import {
   type ServerInfoStatusPayload,
   type ScriptStatusUpdateMessage,
+  type SessionInboundMessage,
   type SessionOutboundMessage,
   type WSHelloMessage,
   type WSInboundMessage,
@@ -167,6 +170,8 @@ export interface ExternalSocketMetadata {
 export interface SessionAdmission {
   principalId: string;
   permissions: readonly DaemonPermission[];
+  /** A grant-bound peer link: the physical link, or one of its virtual delivery sessions. */
+  hostLink?: { grantId: string; originServerId: string; virtual: boolean };
   hubExecutionAgents?: HubExecutionAgents;
 }
 
@@ -178,10 +183,55 @@ interface PendingConnection {
   authenticating: boolean;
 }
 
+/**
+ * A hello may claim routed or producer authority only on an admitted virtual socket, and a
+ * host-link credential only on a fresh direct socket that is local or encrypted.
+ */
+function helloAuthorityAllowed(
+  ws: WebSocketLike,
+  message: WSHelloMessage,
+  pending: PendingConnection,
+): boolean {
+  if (pending.admission?.hostLink?.virtual)
+    return message.routed === true && !message.auth && !message.producer;
+  if (message.auth?.kind === "hostLink")
+    return (
+      !pending.admission &&
+      !message.routed &&
+      !message.producer &&
+      (pending.identity.peer !== "external" || pending.identity.encrypted === true)
+    );
+  if (message.routed || message.producer)
+    return ws instanceof VirtualHostSocket && pending.admission !== null;
+  return true;
+}
+
+/** Only a plugin socket may use, and must use, its reserved plugin client ID. */
+function invalidPluginClientId(clientId: string, pluginId: string | undefined): boolean {
+  const expected = pluginId ? createPluginClientId(pluginId) : null;
+  return expected !== null ? clientId !== expected : isPluginClientId(clientId);
+}
+
+/** A host-link physical socket carries link control only; its virtual sessions carry delivery. */
+function hostLinkOperationAllowed(
+  hostLink: NonNullable<SessionAdmission["hostLink"]>,
+  type: SessionInboundMessage["type"],
+): boolean {
+  if (hostLink.virtual) return type === "agent.peer.deliver.request";
+  return (
+    type === "hosts.link.open.request" ||
+    type === "hosts.link.ack.request" ||
+    type === "hosts.route.frame.request" ||
+    type === "hosts.route.close.request" ||
+    type === "subscription.release.request"
+  );
+}
+
 interface WebSocketConnectionIdentity {
   connectionId: string;
   transport: "direct" | "relay" | "hub";
   peer: "loopback" | "local_ipc" | "external";
+  encrypted?: boolean;
   browserOrigin: boolean;
   host?: string;
   origin?: string;
@@ -486,6 +536,7 @@ export interface WebSocketLike {
 
 interface SessionConnectionBase {
   hubExecutionAgents?: HubExecutionAgents;
+  hostLink?: SessionAdmission["hostLink"];
   permissionCeiling?: readonly DaemonPermission[];
   session: Session;
   principalId: string;
@@ -512,6 +563,7 @@ type SessionConnection = ReconnectableSessionConnection | PluginSessionConnectio
 interface SocketSessionOptions {
   principalId: string;
   sourceId?: string;
+  routeOriginServerId?: string | null;
   clientId: string;
   appVersion: string | null;
   clientCapabilities: Record<string, unknown> | null;
@@ -598,6 +650,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly logger: pino.Logger;
   private readonly wss: WebSocketServer;
   private readonly hostLinks = new Map<WebSocketLike, DaemonLinkEndpoint>();
+  private readonly hostLinkCredentials: HostLinkCredentials;
+  private readonly peerMessages: PeerMessages;
   private readonly networkTunnel = new NetworkTunnelService();
   private readonly handedOffTunnelSockets = new WeakSet<WebSocketLike>();
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
@@ -630,6 +684,16 @@ export class VoiceAssistantWebSocketServer {
 
   toolHosts() {
     return createToolHosts(this.connectedHosts);
+  }
+  /** A daemon-hosted agent tool sends only as the agent that called it. */
+  sendPeerFromAgent(input: PeerSend, callerAgentId: string): Promise<PeerReceipt> {
+    if (input.senderAgentId !== callerAgentId) {
+      throw new Error("Peer sender does not match the calling agent");
+    }
+    return this.peerMessages.send(input, {
+      sourceId: `agent:${callerAgentId}`,
+      originSessionId: `agent:${callerAgentId}`,
+    });
   }
   private readonly passwordHash: string | undefined;
   private readonly credentialSource: DaemonAuthConfig | undefined;
@@ -845,6 +909,16 @@ export class VoiceAssistantWebSocketServer {
     this.downloadTokenStore = downloadTokenStore;
     this.paseoHome = paseoHome;
     this.connectedHosts = new ConnectedHosts(paseoHome, { serverId, label: getHostName() });
+    this.hostLinkCredentials = new HostLinkCredentials(paseoHome, (id) => this.revokeHostLink(id));
+    this.peerMessages = new PeerMessages({
+      serverId,
+      connectedHosts: this.connectedHosts,
+      agentManager,
+      agentStorage,
+      agentMessages: this.agentMessages,
+      messageReceipts: this.messageReceipts,
+      logger: this.logger.child({ module: "peer-messages" }),
+    });
     this.passwordHash = auth?.password;
     this.daemonConfigStore = daemonConfigStore;
     this.mcpBaseUrl = mcpBaseUrl;
@@ -1229,6 +1303,33 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  /** Closes every pending and active session admitted through a revoked grant. */
+  private async revokeHostLink(grantId: string): Promise<void> {
+    const principalId = `host-link:${grantId}`;
+    for (const [socket, pending] of this.pendingConnections) {
+      if (pending.admission?.principalId !== principalId) continue;
+      this.clearPendingConnection(socket);
+      socket.close(WS_CLOSE_DAEMON_AUTH_FAILED, "Host-link credential revoked");
+    }
+    const connections = [...new Set(this.externalSessionsByKey.values())].filter(
+      (connection) => connection.principalId === principalId,
+    );
+    for (const connection of connections) {
+      for (const socket of connection.sockets) {
+        this.hostLinks.get(socket)?.close("permission_denied");
+        this.hostLinks.delete(socket);
+        socket.close(WS_CLOSE_DAEMON_AUTH_FAILED, "Host-link credential revoked");
+      }
+    }
+    const results = await Promise.allSettled(
+      connections.map((connection) =>
+        this.cleanupConnection(connection, "Host-link credential revoked"),
+      ),
+    );
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
+  }
+
   public prepareForShutdown(): void {
     this.connectionLifecycle = "stopping";
   }
@@ -1587,6 +1688,12 @@ export class VoiceAssistantWebSocketServer {
 
     const requestMetadata = extractSocketRequestMetadata(request);
     const identity = createWebSocketConnectionIdentity(requestMetadata, metadata);
+    identity.encrypted = Boolean(
+      request &&
+      typeof request === "object" &&
+      "socket" in request &&
+      (request.socket as { encrypted?: boolean } | undefined)?.encrypted,
+    );
     if (requestMetadata.localEndpoint)
       this.socketLocalEndpoints.set(ws, requestMetadata.localEndpoint);
     this.socketIdentities.set(ws, identity);
@@ -1651,6 +1758,7 @@ export class VoiceAssistantWebSocketServer {
       appVersion,
       clientCapabilities,
       permissions: admission.permissions,
+      routeOriginServerId: admission.hostLink?.virtual ? admission.hostLink.originServerId : null,
       sourceId:
         lifecycle.kind === "ephemeral-plugin"
           ? `plugin:${lifecycle.pluginId}`
@@ -1706,6 +1814,7 @@ export class VoiceAssistantWebSocketServer {
     const base: SessionConnectionBase = {
       session,
       principalId: admission.principalId,
+      hostLink: admission.hostLink,
       hubExecutionAgents: admission.hubExecutionAgents,
       sessionKey: sessionConnectionKey(admission.principalId, clientId),
       clientId,
@@ -1725,6 +1834,9 @@ export class VoiceAssistantWebSocketServer {
   private createSocketSession(options: SocketSessionOptions): Session {
     return new Session({
       connectedHosts: this.connectedHosts,
+      hostLinkCredentials: this.hostLinkCredentials,
+      peerMessages: this.peerMessages,
+      routeOriginServerId: options.routeOriginServerId,
       getSourceLocalEndpoint: (source) => this.socketLocalEndpoints.get(source),
       getConnectedHostBufferedAmount: () => {
         let total = 0;
@@ -1874,7 +1986,7 @@ export class VoiceAssistantWebSocketServer {
     }
 
     pending.authenticating = true;
-    if (!pending.admission && !(await this.admitPendingHello(ws, message, pending))) return;
+    if (!(await this.admitHello(ws, message, pending))) return;
 
     const clientId = message.clientId.trim();
     if (clientId.length === 0) {
@@ -1889,17 +2001,18 @@ export class VoiceAssistantWebSocketServer {
     }
 
     const pluginId = this.pluginSocketIds.get(ws);
-    const expectedPluginClientId = pluginId ? createPluginClientId(pluginId) : null;
-    if (
-      (expectedPluginClientId !== null && clientId !== expectedPluginClientId) ||
-      (expectedPluginClientId === null && isPluginClientId(clientId))
-    ) {
+    if (invalidPluginClientId(clientId, pluginId)) {
       this.clearPendingConnection(ws);
       pending.connectionLogger.warn({ clientId }, "Rejected reserved plugin clientId");
       ws.close(WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId");
       return;
     }
 
+    if (!this.canActivatePendingHello(ws, pending)) {
+      this.clearPendingConnection(ws);
+      ws.close(WS_CLOSE_DAEMON_AUTH_FAILED, "Host-link credential revoked");
+      return;
+    }
     this.clearPendingConnection(ws);
     let admitted = pending.admission;
     if (!admitted) throw new Error("Admitted hello has no session admission");
@@ -1977,6 +2090,55 @@ export class VoiceAssistantWebSocketServer {
     });
   }
 
+  /** Checks the authority a hello claims, then admits its credential when not yet admitted. */
+  private async admitHello(
+    ws: WebSocketLike,
+    message: WSHelloMessage,
+    pending: PendingConnection,
+  ): Promise<boolean> {
+    if (!helloAuthorityAllowed(ws, message, pending)) {
+      this.clearPendingConnection(ws);
+      await this.rejectHello(ws, message, "incorrect_password");
+      return false;
+    }
+    return pending.admission !== null || (await this.admitPendingHello(ws, message, pending));
+  }
+
+  /** A grant revoked while its hello was authenticating must not activate a session. */
+  private canActivatePendingHello(ws: WebSocketLike, pending: PendingConnection): boolean {
+    if (this.pendingConnections.get(ws) !== pending || ws.readyState !== 1) return false;
+    const grantId = pending.admission?.hostLink?.grantId;
+    return !grantId || this.hostLinkCredentials.hasGrant(grantId);
+  }
+
+  private async admitHostLinkHello(
+    ws: WebSocketLike,
+    message: WSHelloMessage & { auth: { kind: "hostLink"; token: string } },
+    pending: PendingConnection,
+  ): Promise<boolean> {
+    const grant = await this.hostLinkCredentials.authenticate(message.auth.token);
+    if (
+      !grant ||
+      !this.hostLinkCredentials.isActive(grant.id, message.auth.token) ||
+      this.pendingConnections.get(ws) !== pending
+    ) {
+      this.clearPendingConnection(ws);
+      await this.rejectHello(ws, message, "incorrect_password");
+      return false;
+    }
+    // The physical link may only open channels; the grant fixes the origin's server ID.
+    pending.admission = {
+      principalId: `host-link:${grant.id}`,
+      permissions: ["host.link"],
+      hostLink: {
+        grantId: grant.id,
+        originServerId: grant.expectedOriginServerId,
+        virtual: false,
+      },
+    };
+    return true;
+  }
+
   private async admitPendingHello(
     ws: WebSocketLike,
     message: WSHelloMessage,
@@ -1984,6 +2146,12 @@ export class VoiceAssistantWebSocketServer {
   ): Promise<boolean> {
     if (pending.admission) return true;
     try {
+      if (message.auth?.kind === "hostLink")
+        return await this.admitHostLinkHello(
+          ws,
+          message as WSHelloMessage & { auth: { kind: "hostLink"; token: string } },
+          pending,
+        );
       const resolved = await resolveSessionAdmission({
         credential: message.auth,
         passwordHash: this.passwordHash,
@@ -2120,6 +2288,7 @@ export class VoiceAssistantWebSocketServer {
       features: {
         connectedHosts: true,
         hostMultiplexing: true,
+        peerMessagesV1: true,
         // COMPAT(relayProtectedSecurity): added in v0.13.0, remove gate after 2027-04-21.
         relayProtectedSecurity: true,
         usageSetting: true,
@@ -2874,19 +3043,40 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  /** Names why a session may not run this operation, or returns null when it may. */
+  private hostLinkRefusal(
+    ws: WebSocketLike,
+    connection: SessionConnection,
+    request: SessionInboundMessage,
+  ): string | null {
+    if (request.type === "host-link.issue.request") {
+      const identity = this.socketIdentities.get(ws);
+      if (identity?.peer === "external" && !identity.encrypted)
+        return "Host-link grant issuance requires encrypted transport or loopback";
+    }
+    if (connection.hostLink && !hostLinkOperationAllowed(connection.hostLink, request.type))
+      return "Host-link operation is not permitted";
+    return null;
+  }
+
   private hostLink(ws: WebSocketLike, connection: SessionConnection): DaemonLinkEndpoint {
     let link = this.hostLinks.get(ws);
     if (!link) {
       link = new DaemonLinkEndpoint({
         identity: JSON.stringify([connection.principalId, connection.clientId]),
         permissions: () => connection.session.getPermissions(),
+        peerOriginServerId: () =>
+          connection.hostLink?.virtual === false ? connection.hostLink.originServerId : null,
         routed: () => connection.session.isRouted(),
         bufferedAmount: () => this.socketBufferedAmount(ws),
         delivery: connection.session.delivery,
-        admit: (socket, permissions) =>
+        admit: (socket, permissions, originServerId) =>
           this.attachSocket(socket, undefined, undefined, false, {
             principalId: connection.principalId,
             permissions,
+            ...(originServerId && connection.hostLink
+              ? { hostLink: { ...connection.hostLink, virtual: true } }
+              : {}),
           }),
       });
       this.hostLinks.set(ws, link);
@@ -2899,6 +3089,25 @@ export class VoiceAssistantWebSocketServer {
     activeConnection: SessionConnection,
     message: Extract<WSInboundMessage, { type: "session" }>,
   ): Promise<void> {
+    const refusal = this.hostLinkRefusal(ws, activeConnection, message.message);
+    if (refusal) {
+      const request = message.message;
+      const requestId = "requestId" in request ? request.requestId : undefined;
+      if (typeof requestId === "string") {
+        await activeConnection.session.delivery.request(ws, request, async () => {
+          activeConnection.session.delivery.reply({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: request.type,
+              code: "permission_denied",
+              error: refusal,
+            },
+          });
+        });
+      }
+      return;
+    }
     const link = this.hostLink(ws, activeConnection);
     if (link.handles(message.message)) {
       await activeConnection.session.delivery.request(ws, message.message, () =>

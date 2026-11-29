@@ -7,8 +7,8 @@ import type { PaseoApi, createPaseoApi } from "../index.js";
 import type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/protocol/hosts";
 
 export interface PaseoHostActions {
-  list(): Promise<HostDirectory>;
-  observe(): OwnedSubscription<HostDirectory>;
+  list(options?: { includePeerHosts?: boolean }): Promise<HostDirectory>;
+  observe(options?: { includePeerHosts?: boolean }): OwnedSubscription<HostDirectory>;
   add(input: HostAdd): Promise<HostSummary>;
   update(registrationId: string, patch: HostUpdate): Promise<HostSummary>;
   remove(registrationId: string): Promise<void>;
@@ -162,11 +162,11 @@ export function createHostActions(
     if (owner.signal.aborted) throw new Error("Paseo API is disposed");
   };
   return {
-    list: () => {
+    list: (options) => {
       assertActive();
-      return origin.listHosts();
+      return origin.listHosts(options);
     },
-    observe: () => owner.own(() => origin.observeHosts()),
+    observe: (options) => owner.own(() => origin.observeHosts(options)),
     add: (input) => {
       assertActive();
       return origin.addHost(input);
