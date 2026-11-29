@@ -13,6 +13,8 @@ import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 const QUIET_MS = 2000;
 /** Steady arrivals cannot keep a quiet window open longer than this. */
 const MAX_COLLECTING_MS = 10_000;
+/** Bounds a cold resume or mode change before the provider owns the prompt. */
+const ADMISSION_TIMEOUT_MS = 120_000;
 
 interface Message {
   recipientId: string;
@@ -310,6 +312,34 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     inbox.cancelTimer = schedule(QUIET_MS, () => attempt(recipientId));
   }
 
+  async function awaitAdmission<Result>(
+    request: DispatchRequest,
+    dispatch: (guarded: DispatchRequest) => Promise<Result>,
+  ): Promise<Result> {
+    let expired = false;
+    let cancel = () => {};
+    const deadline = new Promise<never>((_, reject) => {
+      cancel = schedule(ADMISSION_TIMEOUT_MS, () => {
+        expired = true;
+        reject(new Error("dispatch_timeout"));
+      });
+    });
+    const guarded: DispatchRequest = {
+      ...request,
+      admit() {
+        if (expired || !request.admit()) return false;
+        // Once the provider owns the prompt, await its disposition normally.
+        cancel();
+        return true;
+      },
+    };
+    try {
+      return await Promise.race([dispatch(guarded), deadline]);
+    } finally {
+      cancel();
+    }
+  }
+
   /** Dispatch one batch. A batch that finds the recipient stopped, or busy when idle-only, stays queued. */
   async function deliver(
     recipientId: string,
@@ -325,12 +355,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         for (const message of messages) message.beforeDispatch?.();
         let disposition: PromptDispatchDisposition;
         try {
-          disposition = await dependencies.dispatch(request);
+          disposition = await awaitAdmission(request, (guarded) => dependencies.dispatch(guarded));
         } catch (error) {
           if (!(error instanceof AgentTurnBusyError) || !closed || messages.some(isWithdrawn))
             throw error;
           // Shutdown drains admitted messages before closing the recipients.
-          disposition = await dependencies.dispatch({ ...request, idleOnly: false });
+          disposition = await awaitAdmission({ ...request, idleOnly: false }, (guarded) =>
+            dependencies.dispatch(guarded),
+          );
         }
         for (const message of messages) claim(message, disposition, request);
         return;
@@ -376,10 +408,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       if (!isOfferable(message)) continue;
       const request = requestFor(recipientId, [message], true, stopped);
       try {
-        const accepted = await tryRunOutOfBand(request, () => {
-          if (!request.admit()) throw new Error("Queued agent message was withdrawn");
-          message.beforeDispatch?.();
-        });
+        const accepted = await awaitAdmission(request, (guarded) =>
+          tryRunOutOfBand(guarded, () => {
+            if (!guarded.admit()) throw new Error("Queued agent message was withdrawn");
+            message.beforeDispatch?.();
+          }),
+        );
         if (accepted) claim(message, "out_of_band", request);
         else message.outOfBandDeclined = true;
       } catch (error) {

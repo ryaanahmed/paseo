@@ -109,6 +109,60 @@ test("recipient timers are independent, later messages form another batch, and c
   expect(() => delivery.enqueue({ recipientId: "a", source, prompt: "closed" })).toThrow("closed");
 });
 
+test("a pre-admission timeout prevents a late resume from submitting an expired batch", async () => {
+  const clock = createClock();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<boolean>();
+  const accepted: string[] = [];
+  const errors: unknown[] = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    dispatch: async (request) => {
+      if (request.messageIds.includes("expired")) {
+        entered.resolve();
+        await resume.promise;
+        const admitted = request.admit();
+        late.resolve(admitted);
+        if (!admitted) throw new Error("Prompt admission refused");
+      } else {
+        expect(request.admit()).toBe(true);
+      }
+      accepted.push(...request.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      errors.push(error);
+    },
+  });
+  const source = { kind: "agent-message" as const, agentId: "sender" };
+  const first = delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "expired",
+    source,
+    prompt: "old",
+  });
+  const expired = expect(first.dispatched).rejects.toThrow("dispatch_timeout");
+  clock.advance(2_000);
+  await entered.promise;
+  clock.advance(120_000);
+  await expired;
+
+  const next = delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "next",
+    source,
+    prompt: "new",
+    activeTurnBehavior: "steer",
+  });
+  await expect(next.dispatched).resolves.toBe("turn_started");
+  resume.resolve();
+  await expect(late.promise).resolves.toBe(false);
+  await delivery.close();
+  expect(accepted).toEqual(["next"]);
+  expect(errors).toHaveLength(1);
+});
+
 test("a stalled recipient cannot block a later recipient's queued message", async () => {
   const clock = createClock();
   const stalled = Promise.withResolvers<void>();
