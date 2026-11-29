@@ -2458,9 +2458,25 @@ test("durable execution treats closing without a provider outcome as unknown", a
 
 test("durable execution distinguishes a reused provider turn ID after session reopen", async () => {
   const directory = mkdtempSync(join(tmpdir(), "agent-execution-reopen-"));
+  class ReusingTurnIdSession extends TestAgentSession {
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = "turn-1";
+      this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+      return { turnId };
+    }
+  }
+  const client = new (class extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig) {
+      return new ReusingTurnIdSession(config);
+    }
+
+    override async resumeSession() {
+      return this.createSession({ provider: "codex", cwd: directory });
+    }
+  })();
   const manager = new AgentManager({
     executionStore: new AgentExecutionStore(join(directory, "executions")),
-    clients: { codex: new TestAgentClient() },
+    clients: { codex: client },
     logger,
   });
   const agent = await manager.createAgent({ provider: "codex", cwd: directory }, undefined, {
