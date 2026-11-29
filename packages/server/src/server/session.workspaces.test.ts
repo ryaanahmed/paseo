@@ -29,6 +29,9 @@ import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { Session } from "./session.js";
 import type { SessionOptions } from "./session.js";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
+import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import { OWNER_PERMISSIONS } from "./authorization/index.js";
 import type { AgentUpdatesService } from "./session/agent-updates/agent-updates-service.js";
 import type { AgentSnapshotPayload, SessionOutboundMessage } from "@getpaseo/protocol/messages";
@@ -578,6 +581,8 @@ function createSessionForWorkspaceTests(
     agentStorage?: { [K in keyof SessionOptions["agentStorage"]]?: unknown };
     projectRegistry?: SessionOptions["projectRegistry"];
     workspaceRegistry?: SessionOptions["workspaceRegistry"];
+    workspaceSetupRuntime?: SessionOptions["workspaceSetupRuntime"];
+    workspaceArchiveOperations?: SessionOptions["workspaceArchiveOperations"];
     github?: ForgeService;
     paseoHome?: string;
     worktreesRoot?: string;
@@ -670,6 +675,8 @@ function createSessionForWorkspaceTests(
       paseoHome: options.paseoHome ?? "/tmp/paseo-test",
       worktreesRoot: options.worktreesRoot,
       agentManager,
+      workspaceSetupRuntime: options.workspaceSetupRuntime,
+      workspaceArchiveOperations: options.workspaceArchiveOperations,
       agentStorage: asAgentStorage({
         listAll: async () => [
           createPersistedWorkspaceRecord({
@@ -6096,6 +6103,167 @@ test("legacy editor RPC requests return daemon unsupported errors", async () => 
   expect(openResponse?.payload.error).toBe(
     "Editor opening moved to the desktop app and is no longer supported by the daemon",
   );
+});
+
+test("settled worker inspection and archive keep the external source and refuse unsafe workspaces", async () => {
+  const emitted: SessionOutboundMessage[] = [];
+  const sourcePath = mkdtempSync(path.join(tmpdir(), "settled-worker-archive-"));
+  const workspace = createPersistedWorkspaceRecord({
+    workspaceId: "worker-workspace",
+    projectId: "worker-project",
+    cwd: sourcePath,
+    kind: "directory",
+    displayName: "worker",
+    background: true,
+    createdAt: "2026-11-29T12:00:00.000Z",
+    updatedAt: "2026-11-29T12:00:00.000Z",
+  });
+  let storedAgents: Array<{ id: string; workspaceId: string; labels: Record<string, string> }> = [];
+  let hasTerminal = false;
+  let terminalAdmission: (() => void) | null = () => {};
+  const setupRuntime = new WorkspaceSetupRuntime();
+  const archiveOperations = new WorkspaceArchiveOperations();
+  const compared: Array<{ commit: boolean }> = [];
+  const session = createSessionForWorkspaceTests({
+    onMessage: (message) => emitted.push(message),
+    agentStorage: { listAll: async () => storedAgents },
+    terminalManager: asTerminalManager({
+      listDirectories: () => [sourcePath],
+      getTerminals: async () => (hasTerminal ? [{}] : []),
+      beginSettledWorkerArchive: () => terminalAdmission,
+    }),
+    workspaceSetupRuntime: setupRuntime,
+    workspaceArchiveOperations: archiveOperations,
+    workspaceRegistry: {
+      initialize: async () => {},
+      existsOnDisk: async () => true,
+      listAll: async () => [workspace],
+      listActive: async () => (workspace.archivedAt ? [] : [workspace]),
+      get: async () => workspace,
+      update: async () => null,
+      upsert: async () => {},
+      archive: async (_workspaceId, archivedAt) => {
+        workspace.archivedAt = archivedAt;
+      },
+      remove: async () => {},
+    },
+    agentManager: {
+      beginSettledWorkerWorkspaceArchive: () => () => {},
+      runSettledWorkerArchive: async (
+        _input: unknown,
+        options: {
+          validateWorkspace: () => Promise<string | null>;
+          commit?: (archivedAt: string) => Promise<void>;
+        },
+      ) => {
+        compared.push({ commit: Boolean(options.commit) });
+        const reason = await options.validateWorkspace();
+        if (reason) return { eligible: false, reason };
+        const archivedAt = "2026-11-29T13:00:00.000Z";
+        await options.commit?.(archivedAt);
+        return { eligible: true, ...(options.commit ? { archivedAt } : {}) };
+      },
+    },
+  });
+  const request = {
+    type: "workspace.settled_worker_archive.inspect.request" as const,
+    requestId: "inspect-worker",
+    workspaceId: workspace.workspaceId,
+    agentId: "worker-agent",
+    parentAgentId: "coordinator",
+    cwd: sourcePath,
+    clientMessageId: "message",
+    turnId: "turn",
+    executionId: "execution",
+  };
+  async function inspect(): Promise<string | undefined> {
+    emitted.length = 0;
+    await session.handleMessage(request);
+    const payload = findByType(
+      emitted,
+      "workspace.settled_worker_archive.inspect.response",
+    )?.payload;
+    expect(payload).toMatchObject({
+      requestId: "inspect-worker",
+      workspaceId: workspace.workspaceId,
+      agentId: "worker-agent",
+      executionId: "execution",
+      error: null,
+    });
+    return payload?.reason;
+  }
+  async function archive() {
+    emitted.length = 0;
+    await session.handleMessage({ ...request, type: "workspace.settled_worker_archive.request" });
+    return findByType(emitted, "workspace.settled_worker_archive.response")?.payload;
+  }
+  try {
+    expect(await inspect()).toBeUndefined();
+    hasTerminal = true;
+    expect(await inspect()).toBe("workspace_has_terminals");
+    hasTerminal = false;
+    let finishSetup!: () => void;
+    const setupCompletion = new Promise<void>((resolve) => {
+      finishSetup = resolve;
+    });
+    setupRuntime.start(workspace.workspaceId, async () => setupCompletion);
+    expect(await inspect()).toBe("workspace_setup_running");
+    expect(await archive()).toMatchObject({ archived: false, reason: "workspace_busy" });
+    finishSetup();
+    await setupRuntime.stop(workspace.workspaceId);
+    workspace.background = false;
+    expect(await inspect()).toBe("workspace_identity_changed");
+    workspace.background = true;
+    workspace.isPaseoOwnedWorktree = true;
+    expect(await inspect()).toBe("workspace_owned");
+    workspace.isPaseoOwnedWorktree = false;
+    storedAgents = [{ id: "other-agent", workspaceId: workspace.workspaceId, labels: {} }];
+    expect(await inspect()).toBe("workspace_not_singleton");
+    storedAgents = [
+      {
+        id: "child-agent",
+        workspaceId: "foreign-workspace",
+        labels: { [PARENT_AGENT_ID_LABEL]: "worker-agent" },
+      },
+    ];
+    expect(await inspect()).toBe("workspace_not_singleton");
+    storedAgents = [];
+
+    // Terminal admission and the workspace lane refuse instead of waiting.
+    terminalAdmission = null;
+    expect(await archive()).toMatchObject({ archived: false, reason: "workspace_busy" });
+    terminalAdmission = () => {};
+    let finishOrdinaryArchive!: () => void;
+    const ordinaryArchive = archiveOperations.archive(
+      workspace.workspaceId,
+      () =>
+        new Promise((resolve) => {
+          finishOrdinaryArchive = () =>
+            resolve({ archivedAgentIds: [], archivedWorkspaceIds: [], removedDirectory: false });
+        }),
+    );
+    compared.length = 0;
+    expect(await archive()).toMatchObject({ archived: false, reason: "workspace_busy" });
+    expect(compared).toEqual([]);
+    finishOrdinaryArchive();
+    await ordinaryArchive;
+
+    expect(await archive()).toMatchObject({
+      archived: true,
+      archivedAt: "2026-11-29T13:00:00.000Z",
+      workspaceId: workspace.workspaceId,
+      agentId: "worker-agent",
+      executionId: "execution",
+      error: null,
+    });
+    expect(workspace.archivedAt).toBe("2026-11-29T13:00:00.000Z");
+    expect(existsSync(sourcePath)).toBe(true);
+    // A setup admitted after the archive is no longer blocked by it.
+    setupRuntime.start(workspace.workspaceId, async () => {});
+    await setupRuntime.stop(workspace.workspaceId);
+  } finally {
+    rmSync(sourcePath, { recursive: true, force: true });
+  }
 });
 
 test("archive_workspace_request hides non-destructive workspace records", async () => {

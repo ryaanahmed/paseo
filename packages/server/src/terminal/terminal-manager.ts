@@ -70,6 +70,11 @@ export interface TerminalManager {
    * them). Callers that answer terminal requests report it instead of an empty list.
    */
   getUnavailableError?(): Error | null;
+  /**
+   * Close terminal creation for a workspace while a settled worker is archived. Returns the
+   * release, or null when a creation is in flight or another archive holds the workspace.
+   */
+  beginSettledWorkerArchive?(workspaceId: string): (() => void) | null;
   getTerminals(cwd: string, options?: { workspaceId?: string }): Promise<TerminalSession[]>;
   createTerminal(options: {
     /** Where the terminal comes from, for plugins' `terminal.create.before` hooks. */

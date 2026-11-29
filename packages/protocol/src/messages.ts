@@ -3043,6 +3043,28 @@ export const ArchiveWorkspaceRequestSchema = z.object({
   requestId: z.string(),
 });
 
+// The exact worker, owner and settled execution a caller observed. The daemon
+// archives the worker's background workspace only while all of them still hold.
+export const SettledWorkerArchiveInputSchema = z.object({
+  workspaceId: z.string().min(1),
+  agentId: z.string().min(1),
+  parentAgentId: z.string().min(1),
+  cwd: z.string().min(1),
+  clientMessageId: z.string().min(1),
+  turnId: z.string().min(1),
+  executionId: z.string().min(1),
+});
+export type SettledWorkerArchiveInput = z.infer<typeof SettledWorkerArchiveInputSchema>;
+
+export const SettledWorkerArchiveInspectRequestSchema = SettledWorkerArchiveInputSchema.extend({
+  type: z.literal("workspace.settled_worker_archive.inspect.request"),
+  requestId: z.string(),
+});
+export const SettledWorkerArchiveRequestSchema = SettledWorkerArchiveInputSchema.extend({
+  type: z.literal("workspace.settled_worker_archive.request"),
+  requestId: z.string(),
+});
+
 // Create a new workspace record. Unlike open_project, this never deduplicates by
 // directory: it always produces a fresh workspace. The source discriminates
 // between an existing local directory and a newly created paseo worktree.
@@ -3814,6 +3836,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceGithubSearchRepositoriesRequestSchema,
   ProjectGithubCloneRequestSchema,
   ArchiveWorkspaceRequestSchema,
+  SettledWorkerArchiveInspectRequestSchema,
+  SettledWorkerArchiveRequestSchema,
   WorkspaceCreateRequestSchema,
   AgentCreateRequestSchema,
   CreationSubscribeRequestSchema,
@@ -4265,6 +4289,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentExecutionOutcomes: z.boolean().optional(),
         agentExecutionLatest: z.boolean().optional(),
         agentRuntimeRetirement: z.boolean().optional(),
+        settledWorkerArchive: z.boolean().optional(),
         providerOptionControls: z.boolean().optional(),
         entityMetadata: z.boolean().optional(),
         diffSubscription: z.boolean().optional(),
@@ -5202,6 +5227,33 @@ export const ArchiveWorkspaceResponseMessageSchema = z.object({
     error: z.string().nullable(),
     // An undo stopped this archive before it finished; `error` carries the reason.
     canceled: z.boolean().optional(),
+  }),
+});
+
+export const SettledWorkerArchiveInspectResponseSchema = z.object({
+  type: z.literal("workspace.settled_worker_archive.inspect.response"),
+  payload: z.object({
+    requestId: z.string(),
+    workspaceId: z.string(),
+    agentId: z.string(),
+    executionId: z.string(),
+    eligible: z.boolean(),
+    reason: z.string().optional(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const SettledWorkerArchiveResponseSchema = z.object({
+  type: z.literal("workspace.settled_worker_archive.response"),
+  payload: z.object({
+    requestId: z.string(),
+    workspaceId: z.string(),
+    agentId: z.string(),
+    executionId: z.string(),
+    archived: z.boolean(),
+    archivedAt: z.string().optional(),
+    reason: z.string().optional(),
+    error: z.string().nullable(),
   }),
 });
 
@@ -7945,6 +7997,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   LegacyListAvailableEditorsResponseMessageSchema,
   LegacyOpenInEditorResponseMessageSchema,
   ArchiveWorkspaceResponseMessageSchema,
+  SettledWorkerArchiveInspectResponseSchema,
+  SettledWorkerArchiveResponseSchema,
   FetchAgentResponseMessageSchema,
   AgentExecutionGetResponseSchema,
   AgentRuntimeRetireResponseSchema,

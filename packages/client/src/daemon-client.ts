@@ -34,6 +34,7 @@ import {
 } from "./connection/index.js";
 import { CreationClient } from "./creation/index.js";
 import type { CreationSnapshot } from "@getpaseo/protocol/messages";
+import type { SettledWorkerArchiveInput } from "@getpaseo/protocol/messages";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { z } from "zod";
 import type { SessionEventSubscription } from "@getpaseo/protocol/messages";
@@ -3406,6 +3407,32 @@ export class DaemonClient {
       requestId,
       message: { type: "workspace.setup.run.request", workspaceId },
     });
+  }
+
+  private assertSettledWorkerArchive(): void {
+    if (this.lastServerInfoMessage?.features?.settledWorkerArchive !== true) {
+      throw new Error("settled_worker_archive_unavailable");
+    }
+  }
+
+  async inspectSettledWorkerArchive(input: SettledWorkerArchiveInput, requestId?: string) {
+    this.assertSettledWorkerArchive();
+    return this.sendNamespacedCorrelatedSessionRequest<"workspace.settled_worker_archive.inspect.response">(
+      {
+        requestId,
+        message: { type: "workspace.settled_worker_archive.inspect.request", ...input },
+      },
+    );
+  }
+
+  async archiveSettledWorker(input: SettledWorkerArchiveInput, requestId?: string) {
+    this.assertSettledWorkerArchive();
+    return this.sendNamespacedCorrelatedSessionRequest<"workspace.settled_worker_archive.response">(
+      {
+        requestId,
+        message: { type: "workspace.settled_worker_archive.request", ...input },
+      },
+    );
   }
 
   async retireAgentRuntime(

@@ -9,6 +9,7 @@ import {
   type WorkspaceBaseBranchService,
 } from "./session/workspace-base-branch/service.js";
 import type { WorkspaceBaseBranchSetRequest } from "@getpaseo/protocol/messages";
+import type { SettledWorkerArchiveInput } from "@getpaseo/protocol/messages";
 
 import { searchTimeline } from "./agent/chat-search/index.js";
 import type { BrowserToolsBroker } from "./browser-tools/broker.js";
@@ -2827,6 +2828,7 @@ export class Session {
       this.dispatchWorkspaceStateMessage(msg) ??
       this.dispatchWorkspaceLabelMessage(msg) ??
       this.dispatchWorkspaceSetupMessage(msg) ??
+      this.dispatchSettledWorkerArchiveMessage(msg) ??
       this.dispatchMetadataMessage(msg) ??
       this.dispatchWorkspaceAndProjectMessage(msg)
     );
@@ -3594,6 +3596,18 @@ export class Session {
       default:
         return undefined;
     }
+  }
+
+  private dispatchSettledWorkerArchiveMessage(
+    msg: SessionInboundMessage,
+  ): Promise<void> | undefined {
+    if (msg.type === "workspace.settled_worker_archive.inspect.request") {
+      return this.handleSettledWorkerArchiveRequest(msg, false);
+    }
+    if (msg.type === "workspace.settled_worker_archive.request") {
+      return this.handleSettledWorkerArchiveRequest(msg, true);
+    }
+    return undefined;
   }
 
   private dispatchWorkspaceSetupMessage(msg: SessionInboundMessage): Promise<void> | undefined {
@@ -8398,6 +8412,165 @@ export class Session {
       },
       request,
     );
+  }
+
+  // A settled worker's workspace is a singleton background directory that Paseo does not own:
+  // no other agent or child in it, no setup, script or terminal running.
+  private async validateSettledWorkerWorkspace(
+    expected: SettledWorkerArchiveInput,
+  ): Promise<string | null> {
+    const workspace = await this.workspaceRegistry.get(expected.workspaceId);
+    if (!workspace || !workspace.background || workspace.cwd !== expected.cwd) {
+      return "workspace_identity_changed";
+    }
+    if (workspace.isPaseoOwnedWorktree) return "workspace_owned";
+    const sharesWorkspace = (agent: {
+      id: string;
+      workspaceId?: string | null;
+      labels?: Record<string, string>;
+    }) =>
+      (agent.workspaceId === expected.workspaceId && agent.id !== expected.agentId) ||
+      getParentAgentIdFromLabels(agent.labels) === expected.agentId;
+    if (
+      (await this.agentStorage.listAll()).some(sharesWorkspace) ||
+      this.agentManager.listAgents({ includeInternal: true }).some(sharesWorkspace)
+    ) {
+      return "workspace_not_singleton";
+    }
+    if (this.workspaceSetupRuntime.isRunning(expected.workspaceId)) {
+      return "workspace_setup_running";
+    }
+    if (
+      this.scriptRuntimeStore
+        ?.listForWorkspace(expected.workspaceId)
+        .some((script) => script.lifecycle === "running")
+    ) {
+      return "workspace_script_running";
+    }
+    const terminalManager = this.terminalManager;
+    if (terminalManager) {
+      const terminals = await Promise.all(
+        terminalManager
+          .listDirectories()
+          .map((cwd) => terminalManager.getTerminals(cwd, { workspaceId: expected.workspaceId })),
+      );
+      if (terminals.some((sessions) => sessions.length > 0)) return "workspace_has_terminals";
+    }
+    return null;
+  }
+
+  private async handleSettledWorkerArchiveRequest(
+    request: Extract<
+      SessionInboundMessage,
+      {
+        type:
+          | "workspace.settled_worker_archive.inspect.request"
+          | "workspace.settled_worker_archive.request";
+      }
+    >,
+    archive: boolean,
+  ): Promise<void> {
+    const expected: SettledWorkerArchiveInput = {
+      workspaceId: request.workspaceId,
+      agentId: request.agentId,
+      parentAgentId: request.parentAgentId,
+      cwd: request.cwd,
+      clientMessageId: request.clientMessageId,
+      turnId: request.turnId,
+      executionId: request.executionId,
+    };
+    const compare = (commit?: (archivedAt: string) => Promise<void>) =>
+      this.agentManager.runSettledWorkerArchive(expected, {
+        hasPendingDelivery: () => this.agentMessages.hasPending(expected.agentId),
+        validateWorkspace: () => this.validateSettledWorkerWorkspace(expected),
+        commit,
+      });
+    try {
+      const result = archive
+        ? await this.commitSettledWorkerArchive(expected, compare)
+        : await compare();
+      this.emitSettledWorkerArchiveOutcome(request, archive, result, null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.emitSettledWorkerArchiveOutcome(request, archive, { eligible: false }, message);
+    }
+  }
+
+  // Lock order is workspace lane, checkout, setup, terminals, agent registration, then the
+  // agent's own lanes inside the manager. Any holder refuses instead of waiting.
+  private async commitSettledWorkerArchive(
+    expected: SettledWorkerArchiveInput,
+    compare: (
+      commit: (archivedAt: string) => Promise<void>,
+    ) => Promise<{ eligible: boolean; reason?: string; archivedAt?: string }>,
+  ): Promise<{ eligible: boolean; reason?: string; archivedAt?: string }> {
+    const busy = { eligible: false, reason: "workspace_busy" };
+    const settling = this.workspaceArchiveOperations.settle(expected.workspaceId, () =>
+      this.withWorkspaceCheckout(expected.workspaceId, async () => {
+        const releases: Array<() => void> = [];
+        try {
+          const releaseSetup = this.workspaceSetupRuntime.beginSettledWorkerArchive(
+            expected.workspaceId,
+          );
+          if (!releaseSetup) return busy;
+          releases.push(releaseSetup);
+          const releaseTerminals = this.terminalManager?.beginSettledWorkerArchive
+            ? this.terminalManager.beginSettledWorkerArchive(expected.workspaceId)
+            : () => {};
+          if (!releaseTerminals) return busy;
+          releases.push(releaseTerminals);
+          const releaseWorkspace = this.agentManager.beginSettledWorkerWorkspaceArchive(
+            expected.workspaceId,
+          );
+          if (!releaseWorkspace) return busy;
+          releases.push(releaseWorkspace);
+
+          return await compare(async (archivedAt) => {
+            await this.archiveWorkspaceRecord(expected.workspaceId, archivedAt);
+            await this.publishWorkspaceArchiveUpdates([expected.workspaceId]);
+          });
+        } finally {
+          for (const release of releases.toReversed()) release();
+        }
+      }),
+    );
+    return settling ? settling : busy;
+  }
+
+  private emitSettledWorkerArchiveOutcome(
+    request: SettledWorkerArchiveInput & { requestId: string },
+    archive: boolean,
+    result: { eligible: boolean; reason?: string; archivedAt?: string },
+    error: string | null,
+  ): void {
+    const identity = {
+      requestId: request.requestId,
+      workspaceId: request.workspaceId,
+      agentId: request.agentId,
+      executionId: request.executionId,
+    };
+    if (archive) {
+      this.emit({
+        type: "workspace.settled_worker_archive.response",
+        payload: {
+          ...identity,
+          archived: result.eligible,
+          ...(result.archivedAt ? { archivedAt: result.archivedAt } : {}),
+          ...(result.reason ? { reason: result.reason } : {}),
+          error,
+        },
+      });
+      return;
+    }
+    this.emit({
+      type: "workspace.settled_worker_archive.inspect.response",
+      payload: {
+        ...identity,
+        eligible: result.eligible,
+        ...(result.reason ? { reason: result.reason } : {}),
+        error,
+      },
+    });
   }
 
   private async handleArchiveWorkspaceRequest(

@@ -52,6 +52,46 @@ function parkedArchive(agentIds: string[]) {
 }
 
 describe("WorkspaceArchiveOperations", () => {
+  test("a settled-worker archive refuses a held lane and holds archive, undo and restore behind it", async () => {
+    const operations = new WorkspaceArchiveOperations();
+    const archive = parkedArchive(["agent-a"]);
+    const archiveDone = operations.archive("ws", archive.run);
+    await archive.started;
+    expect(operations.settle("ws", async () => "settled")).toBeNull();
+    archive.release();
+    await archiveDone;
+
+    const settling = deferred();
+    const order: string[] = [];
+    const settled = operations.settle("ws", async () => {
+      await settling.promise;
+      order.push("settled");
+      return "settled";
+    });
+    expect(settled).not.toBeNull();
+    expect(operations.settle("ws", async () => "again")).toBeNull();
+    const undone = operations.undo("ws", async () => {
+      order.push("undo");
+    });
+    const restored = operations.restore("ws", async () => {
+      order.push("restore");
+    });
+    const rearchived = operations.archive("ws", async () => {
+      order.push("archive");
+      return archived([]);
+    });
+    await Promise.resolve();
+    expect(order).toEqual([]);
+    settling.resolve();
+    await expect(settled).resolves.toBe("settled");
+    await undone;
+    await restored;
+    await rearchived;
+    expect(order[0]).toBe("settled");
+    expect(order).toContain("undo");
+    expect(order.at(-1)).toBe("archive");
+  });
+
   test("an undo during a running archive aborts it and restores the agents it took down", async () => {
     const operations = new WorkspaceArchiveOperations();
     const archive = parkedArchive(["agent-a", "agent-b"]);

@@ -2134,6 +2134,7 @@ export class VoiceAssistantWebSocketServer {
         agentExecutionOutcomes: true,
         agentExecutionLatest: true,
         agentRuntimeRetirement: true,
+        settledWorkerArchive: true,
         workspaceRequestReceipts: true,
         creationLifecycle: true,
         hubAgentRpc: true,

@@ -9,7 +9,7 @@ import {
 } from "./agent-messages/index.js";
 import { expect, test, vi, onTestFinished } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -2584,6 +2584,296 @@ test("runtime retirement closes only the current settled session and retains its
     await manager.closeAgent(agent.id);
     await manager.flush();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+async function settledWorkerFixture() {
+  const directory = mkdtempSync(join(tmpdir(), "agent-settled-archive-"));
+  const registry = new AgentStorage(join(directory, "agents"), logger);
+  const executionStore = new AgentExecutionStore(join(directory, "executions"));
+  const client = new TestAgentClient();
+  const manager = new AgentManager({
+    executionStore,
+    registry,
+    clients: { codex: client },
+    logger,
+  });
+  const agent = await manager.createAgent({ provider: "codex", cwd: directory }, undefined, {
+    workspaceId: "worker-workspace",
+    labels: { [PARENT_AGENT_ID_LABEL]: "coordinator" },
+  });
+  const execution = {
+    agentId: agent.id,
+    executionId: "settled",
+    provider: "codex" as const,
+    providerSessionId: agent.persistence?.sessionId,
+    turnId: "settled-turn",
+    clientMessageId: "settled-message",
+    status: "completed" as const,
+    startedAt: "2026-11-29T12:00:00.000Z",
+    updatedAt: "2026-11-29T12:01:00.000Z",
+  };
+  await executionStore.create(execution);
+  const retirement = {
+    executionId: execution.executionId,
+    turnId: execution.turnId,
+    clientMessageId: execution.clientMessageId,
+    parentAgentId: "coordinator",
+    cwd: directory,
+  };
+  const expected = { ...retirement, workspaceId: "worker-workspace", agentId: agent.id };
+  const options = (commit?: (archivedAt: string) => Promise<void>) => ({
+    hasPendingDelivery: () => false,
+    validateWorkspace: async () => null,
+    commit,
+  });
+  const retire = () => manager.retireAgentRuntime(agent.id, retirement, () => false);
+  const cleanup = async () => {
+    for (const live of manager.listAgents({ includeInternal: true })) {
+      await manager.closeAgent(live.id);
+    }
+    await manager.flush();
+    rmSync(directory, { recursive: true, force: true });
+  };
+  return {
+    directory,
+    registry,
+    executionStore,
+    client,
+    manager,
+    agent,
+    execution,
+    expected,
+    options,
+    retire,
+    cleanup,
+  };
+}
+
+test("settled worker archive commits only a cold exact worker and keeps its execution and source", async () => {
+  const f = await settledWorkerFixture();
+  try {
+    expect(await f.manager.runSettledWorkerArchive(f.expected, f.options())).toMatchObject({
+      eligible: false,
+      reason: "worker_runtime_loaded",
+    });
+    await f.retire();
+    expect(await f.manager.runSettledWorkerArchive(f.expected, f.options())).toEqual({
+      eligible: true,
+    });
+    expect(
+      await f.manager.runSettledWorkerArchive(f.expected, {
+        ...f.options(async () => {}),
+        hasPendingDelivery: () => true,
+      }),
+    ).toMatchObject({ eligible: false, reason: "worker_busy" });
+    expect(
+      await f.manager.runSettledWorkerArchive(f.expected, {
+        ...f.options(async () => {}),
+        validateWorkspace: async () => "workspace_has_terminals",
+      }),
+    ).toMatchObject({ eligible: false, reason: "workspace_has_terminals" });
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBeUndefined();
+
+    const commit = vi.fn(async () => {});
+    const result = await f.manager.runSettledWorkerArchive(f.expected, f.options(commit));
+    expect(result).toMatchObject({ eligible: true, archivedAt: expect.any(String) });
+    expect(commit).toHaveBeenCalledWith(result.archivedAt);
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBe(result.archivedAt);
+    expect(await f.manager.getExecution(f.agent.id, { kind: "latest" })).toEqual(f.execution);
+    expect(existsSync(f.directory)).toBe(true);
+    // A retry after a lost acknowledgement reports the same archive.
+    expect(
+      await f.manager.runSettledWorkerArchive(
+        f.expected,
+        f.options(async () => {}),
+      ),
+    ).toEqual(result);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive refuses a changed latest execution without archiving", async () => {
+  const f = await settledWorkerFixture();
+  try {
+    await f.retire();
+    await f.executionStore.create({
+      ...f.execution,
+      executionId: "newer-execution",
+      startedAt: "2026-11-29T12:02:00.000Z",
+    });
+    const commit = vi.fn(async () => {});
+    expect(await f.manager.runSettledWorkerArchive(f.expected, f.options(commit))).toMatchObject({
+      eligible: false,
+      reason: "agent_runtime_retirement_execution_changed",
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBeUndefined();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("settled workspace archive refuses overlapping agent registration and blocks new ones", async () => {
+  const f = await settledWorkerFixture();
+  const proceed = deferred<void>();
+  try {
+    vi.spyOn(f.client, "createSession").mockImplementation(async (config) => {
+      await proceed.promise;
+      return new TestAgentSession(config);
+    });
+    const creating = f.manager.createAgent({ provider: "codex", cwd: f.directory }, undefined, {
+      workspaceId: "worker-workspace",
+    });
+    expect(f.manager.beginSettledWorkerWorkspaceArchive("worker-workspace")).toBeNull();
+    proceed.resolve();
+    await creating;
+    await new Promise((resolve) => setImmediate(resolve));
+    const release = f.manager.beginSettledWorkerWorkspaceArchive("worker-workspace");
+    expect(release).toBeTypeOf("function");
+    expect(f.manager.beginSettledWorkerWorkspaceArchive("worker-workspace")).toBeNull();
+    await expect(
+      f.manager.createAgent({ provider: "codex", cwd: f.directory }, undefined, {
+        workspaceId: "worker-workspace",
+      }),
+    ).rejects.toThrow("settled_worker_archive_in_progress");
+    release?.();
+  } finally {
+    proceed.resolve();
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive refuses a resume of its provider session in flight or registered", async () => {
+  const f = await settledWorkerFixture();
+  const started = deferred<void>();
+  const proceed = deferred<void>();
+  try {
+    await f.retire();
+    const handle = (await f.registry.get(f.agent.id))!.persistence!;
+    vi.spyOn(f.client, "resumeSession").mockImplementation(async (_handle, config) => {
+      started.resolve();
+      await proceed.promise;
+      const session = new TestAgentSession({ provider: "codex", cwd: config?.cwd ?? f.directory });
+      vi.spyOn(session, "describePersistence").mockReturnValue(handle);
+      return session;
+    });
+    // A resume without an agent ID or workspace still owns the provider session.
+    const resuming = f.manager.resumeAgentFromPersistence(handle, { cwd: f.directory });
+    await started.promise;
+    const commit = vi.fn(async () => {});
+    expect(await f.manager.runSettledWorkerArchive(f.expected, f.options(commit))).toMatchObject({
+      eligible: false,
+      reason: "worker_provider_session_busy",
+    });
+    proceed.resolve();
+    await resuming;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await f.manager.runSettledWorkerArchive(f.expected, f.options(commit))).toMatchObject({
+      eligible: false,
+      reason: "worker_provider_session_aliased",
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect((await f.registry.get(f.agent.id))?.archivedAt).toBeUndefined();
+  } finally {
+    proceed.resolve();
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive blocks resume, import, sends and new children through commit", async () => {
+  const f = await settledWorkerFixture();
+  const committing = deferred<void>();
+  const finishCommit = deferred<void>();
+  try {
+    await f.retire();
+    const other = await f.manager.createAgent({ provider: "codex", cwd: f.directory }, undefined, {
+      workspaceId: "another-workspace",
+    });
+    const handle = (await f.registry.get(f.agent.id))!.persistence!;
+    const archiving = f.manager.runSettledWorkerArchive(
+      f.expected,
+      f.options(async () => {
+        committing.resolve();
+        await finishCommit.promise;
+      }),
+    );
+    await committing.promise;
+    expect(() => f.manager.resumeAgentFromPersistence(handle, { cwd: f.directory })).toThrow(
+      "settled_worker_native_session_archiving",
+    );
+    expect(() =>
+      f.manager.importProviderSession({
+        provider: "codex",
+        providerHandleId: handle.sessionId,
+        cwd: f.directory,
+        workspaceId: "other-workspace",
+      }),
+    ).toThrow("settled_worker_native_session_archiving");
+    await expect(
+      f.manager.createAgent({ provider: "codex", cwd: f.directory }, undefined, {
+        workspaceId: "other-workspace",
+        labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+      }),
+    ).rejects.toThrow("settled_worker_parent_archiving");
+    expect(() =>
+      f.manager.updateAgentMetadata(other.id, {
+        labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+      }),
+    ).toThrow("settled_worker_parent_archiving");
+    expect(() => f.manager.streamAgent(f.agent.id, "late")).toThrow("agent_runtime_retiring");
+    finishCommit.resolve();
+    await expect(archiving).resolves.toMatchObject({ eligible: true });
+    expect((await f.registry.get(other.id))?.labels[PARENT_AGENT_ID_LABEL]).toBeUndefined();
+  } finally {
+    finishCommit.resolve();
+    await f.cleanup();
+  }
+});
+
+test("settled worker archive refuses an in-flight child registration elsewhere and never cascades", async () => {
+  const f = await settledWorkerFixture();
+  const started = deferred<void>();
+  const proceed = deferred<void>();
+  try {
+    await f.retire();
+    const child = await f.manager.createAgent({ provider: "codex", cwd: f.directory }, undefined, {
+      workspaceId: "other-workspace",
+      labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+    });
+    vi.spyOn(f.client, "createSession").mockImplementation(async (config) => {
+      started.resolve();
+      await proceed.promise;
+      return new TestAgentSession(config);
+    });
+    const creating = f.manager.createAgent({ provider: "codex", cwd: f.directory }, undefined, {
+      workspaceId: "other-workspace",
+      labels: { [PARENT_AGENT_ID_LABEL]: f.agent.id },
+    });
+    await started.promise;
+    const commit = vi.fn(async () => {});
+    expect(await f.manager.runSettledWorkerArchive(f.expected, f.options(commit))).toMatchObject({
+      eligible: false,
+      reason: "worker_child_registration_busy",
+    });
+    expect(commit).not.toHaveBeenCalled();
+    proceed.resolve();
+    await creating;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // The manager's own transition never cascades; the session's validator refuses children.
+    await expect(
+      f.manager.runSettledWorkerArchive(
+        f.expected,
+        f.options(async () => {}),
+      ),
+    ).resolves.toMatchObject({ eligible: true });
+    expect((await f.registry.get(child.id))?.archivedAt).toBeUndefined();
+    expect(f.manager.getAgent(child.id)).not.toBeNull();
+  } finally {
+    proceed.resolve();
+    await f.cleanup();
   }
 });
 

@@ -24,7 +24,8 @@ type LaneEntry =
       supersededBy: Promise<void> | null;
       done: Promise<void>;
     }
-  | { kind: "undoing"; done: Promise<void> };
+  | { kind: "undoing"; done: Promise<void> }
+  | { kind: "settling"; done: Promise<void> };
 
 /**
  * Daemon-wide coordinator for workspace archive, undo, and restore operations.
@@ -36,6 +37,8 @@ type LaneEntry =
  * - A restore while an archive runs waits for the archive without aborting it, then restores.
  * - An archive while an undo or restore runs waits for it, then archives.
  * - A duplicate undo or restore while recovery runs joins it.
+ * - A settled-worker archive runs only on an empty lane and refuses otherwise. Any archive, undo
+ *   or restore that arrives while it runs waits for it.
  *
  * Per-checkout gates:
  * - Any archive or recovery mutating the same backing checkout directory (including CLI worktree
@@ -95,6 +98,23 @@ export class WorkspaceArchiveOperations {
     return done;
   }
 
+  /**
+   * Run a settled-worker archive alone on the workspace lane. Returns null without running when
+   * any other archive, undo or restore holds the lane, so the caller can refuse rather than wait.
+   */
+  settle<T>(workspaceId: string, run: () => Promise<T>): Promise<T> | null {
+    if (this.lanes.has(workspaceId)) return null;
+    const result = run();
+    this.claim(workspaceId, {
+      kind: "settling",
+      done: result.then(
+        () => undefined,
+        () => undefined,
+      ),
+    });
+    return result;
+  }
+
   undo(
     workspaceId: string,
     restore: (input: WorkspaceArchiveUndoInput) => Promise<void>,
@@ -113,7 +133,10 @@ export class WorkspaceArchiveOperations {
       pendingArchive = current.pendingArchive;
     }
     pendingArchive?.controller.abort();
+    // A settled-worker archive cannot be canceled; undo restores what it committed.
+    const settling = current?.kind === "settling" ? current.done : undefined;
     const done = (async () => {
+      await settled(settling);
       const outcome = pendingArchive ? await pendingArchive.done.catch(() => undefined) : undefined;
       await restore({ archivedAt: outcome?.kind === "canceled" ? outcome.archivedAt : undefined });
     })();
