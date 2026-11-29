@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { writeJsonFileAtomic } from "../atomic-file.js";
@@ -13,6 +13,8 @@ interface SendMessageInput {
   agentId: string;
   messageId: string;
   request: unknown;
+  /** Recognizes a local refusal which proves the provider never received this prompt. */
+  refusedBeforeSubmission?: (error: unknown) => boolean;
   /**
    * Delivers the message. It awaits `beforeDispatch` immediately before the provider can receive
    * the message; a failure before that call proves nothing was submitted and leaves no receipt.
@@ -53,10 +55,19 @@ export class MessageReceipts {
     }
     const receipt = { fingerprint, agentId: input.agentId };
     let pending: Promise<void> | null = null;
-    await input.send(() => {
-      pending ??= writeJsonFileAtomic(file, { ...receipt, state: "pending" });
-      return pending;
-    });
+    try {
+      await input.send(() => {
+        pending ??= writeJsonFileAtomic(file, { ...receipt, state: "pending" });
+        return pending;
+      });
+    } catch (error) {
+      // Definite idle refusal after the receipt write lets the caller retry with the same ID.
+      if (pending && input.refusedBeforeSubmission?.(error)) {
+        await pending;
+        await unlink(file);
+      }
+      throw error;
+    }
     await writeJsonFileAtomic(file, { ...receipt, state: "completed" });
   }
 }

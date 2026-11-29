@@ -1,3 +1,5 @@
+import type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
+export type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
 import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 export type { TerminalReplayEvent, TerminalStreamEvent } from "./terminal-stream-router.js";
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
@@ -405,6 +407,8 @@ export interface PaseoAgentBackgroundWorkSubscribeOptions {
 }
 
 export interface PaseoAgentHandle {
+  /** Reads one exact execution record by execution ID, submission ID, or latest start. */
+  execution(query: AgentExecutionQuery): Promise<AgentExecution | null>;
   readonly id: string;
   readonly address: AgentAddress;
   /**
@@ -1149,6 +1153,7 @@ function createAgentHandleFactory(
         current = result?.agent ?? null;
         return result;
       },
+      execution: (query) => daemonClient.getAgentExecution(id, query),
       send: async (text, options) => {
         await daemonClient.sendAgentMessage(id, text, options);
       },

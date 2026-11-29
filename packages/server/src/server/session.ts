@@ -86,6 +86,8 @@ import { ensureAgentLoaded, ensureUnarchivedAgentLoaded } from "./agent/agent-lo
 import {
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
+  IdleSendRefused,
+  requireIdleSend,
   unarchiveAgentState,
 } from "./agent/agent-prompt.js";
 import {
@@ -3339,6 +3341,10 @@ export class Session {
   }
 
   private dispatchAgentLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    return this.dispatchAgentReadMessage(msg) ?? this.dispatchAgentControlMessage(msg);
+  }
+
+  private dispatchAgentReadMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_agents_request":
         return this.handleFetchAgents(msg);
@@ -3348,6 +3354,15 @@ export class Session {
         return this.handleFetchRecentProviderSessions(msg);
       case "fetch_agent_request":
         return this.handleFetchAgent(msg.agentId, msg.requestId);
+      case "agent.execution.get.request":
+        return this.handleGetAgentExecution(msg);
+      default:
+        return undefined;
+    }
+  }
+
+  private dispatchAgentControlMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    switch (msg.type) {
       case "delete_agent_request":
         return this.handleDeleteAgentRequest(msg.agentId, msg.requestId);
       case "archive_agent_request":
@@ -8714,6 +8729,28 @@ export class Session {
     }
   }
 
+  private async handleGetAgentExecution(
+    msg: Extract<SessionInboundMessage, { type: "agent.execution.get.request" }>,
+  ): Promise<void> {
+    // Use the exact agent and submission identity without scanning conversation history.
+    try {
+      const execution = await this.agentManager.getExecution(msg.agentId, msg.query);
+      this.emit({
+        type: "agent.execution.get.response",
+        payload: { requestId: msg.requestId, execution, error: null },
+      });
+    } catch (error) {
+      this.emit({
+        type: "agent.execution.get.response",
+        payload: {
+          requestId: msg.requestId,
+          execution: null,
+          error: error instanceof Error ? error.message : "agent_execution_unavailable",
+        },
+      });
+    }
+  }
+
   private async handleFetchAgent(agentIdOrIdentifier: string, requestId: string): Promise<void> {
     // An unknown agent is a null agent, not an error. Errors are for empty or ambiguous identifiers.
     const resolved = await this.resolveAgentIdentifier(agentIdOrIdentifier);
@@ -9321,7 +9358,7 @@ export class Session {
       let deliveryStatus: "queued" | undefined;
       let queuedReceipt: { activeTurnBehavior: AgentMessageBehavior; guidance: string } | undefined;
       const send = async (beforeDispatch: () => Promise<void>) => {
-        if (msg.sourceAgentId) {
+        if (msg.sourceAgentId && requested !== "reject") {
           await beforeDispatch();
           const receipt = this.agentMessages.enqueue({
             recipientId: agentId,
@@ -9352,9 +9389,17 @@ export class Session {
           agentId,
           prompt,
           messageId: msg.messageId,
-          activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
+          source: msg.sourceAgentId
+            ? {
+                kind: "agent-message",
+                agentId: msg.sourceAgentId,
+                serverId: msg.sourceAgentServerId,
+              }
+            : undefined,
+          activeTurnBehavior:
+            requested === "steer" || requested === "reject" ? requested : "interrupt",
           sessionMode: msg.sessionMode,
-          clearPendingPermissions: true,
+          clearPendingPermissions: requested !== "reject",
           beforeDispatch,
           logger: this.sessionLogger,
         });
@@ -9379,7 +9424,13 @@ export class Session {
               activeTurnBehavior:
                 msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
             },
+            refusedBeforeSubmission: (error) => error instanceof IdleSendRefused,
             send: async (beforeDispatch) => {
+              if (requested === "reject") {
+                const stored = await this.agentStorage.get(agentId);
+                if (stored?.archivedAt) throw new IdleSendRefused("agent_archived");
+                requireIdleSend(this.agentManager, agentId);
+              }
               if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
               await send(beforeDispatch);
             },
@@ -9410,7 +9461,9 @@ export class Session {
       });
     } catch (error) {
       if (this.delivery.requestSignal.aborted) return;
-      this.handleAgentRunError(resolved.agentId, error, "Failed to send agent message");
+      if (!(error instanceof IdleSendRefused)) {
+        this.handleAgentRunError(resolved.agentId, error, "Failed to send agent message");
+      }
       this.emit({
         type: "send_agent_message_response",
         payload: {

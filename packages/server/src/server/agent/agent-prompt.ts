@@ -30,6 +30,20 @@ export type AgentRunController = Pick<
 
 export class AgentTurnBusyError extends Error {}
 
+export class IdleSendRefused extends Error {}
+
+export function requireIdleSend(
+  agentManager: Pick<AgentRunController, "getAgent" | "hasInFlightRun">,
+  agentId: string,
+): void {
+  if (
+    agentManager.hasInFlightRun(agentId) ||
+    agentManager.getAgent(agentId)?.pendingPermissions.size
+  ) {
+    throw new IdleSendRefused("agent_busy");
+  }
+}
+
 /** The turn a steer targeted ended or changed before the provider took the steer. */
 export class AgentTurnChangedError extends Error {}
 
@@ -39,7 +53,7 @@ export interface StartAgentRunOptions {
   /** Called after selecting the run, before consuming its events. */
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
   replaceRunning?: boolean;
-  activeTurnBehavior?: ActiveTurnBehavior;
+  activeTurnBehavior?: ActiveTurnBehavior | "reject";
   runOptions?: AgentRunOptions;
   /** Ask the provider to deny permissions blocking this steer. */
   clearPendingPermissions?: boolean;
@@ -97,7 +111,11 @@ async function startOrReplaceRun(
   iterator: AsyncGenerator<import("./agent-sdk-types.js").AgentStreamEvent>;
   replaced: boolean;
 }> {
-  const replaced = Boolean(options?.replaceRunning && agentManager.hasInFlightRun(agentId));
+  const reject = options?.activeTurnBehavior === "reject";
+  if (reject) requireIdleSend(agentManager, agentId);
+  const replaced = Boolean(
+    !reject && options?.replaceRunning && agentManager.hasInFlightRun(agentId),
+  );
   const iterator = replaced
     ? await agentManager.replaceAgentRun(agentId, prompt, options?.runOptions, promptStart)
     : agentManager.streamAgent(agentId, prompt, options?.runOptions, promptStart);
@@ -110,6 +128,21 @@ async function drainAgentRunIterator(
   for await (const _ of iterator) {
     // Events are broadcast via AgentManager subscribers.
   }
+}
+
+function prepareOutOfBandAdmission(
+  agentManager: AgentRunController,
+  agentId: string,
+  options: StartAgentRunOptions | undefined,
+): (() => void) | undefined {
+  const reject = options?.activeTurnBehavior === "reject";
+  if (reject) requireIdleSend(agentManager, agentId);
+  const admit = options?.admit;
+  if (!admit && !reject) return undefined;
+  return () => {
+    if (reject) requireIdleSend(agentManager, agentId);
+    if (admit?.() === false) throw new Error("Queued agent message was withdrawn");
+  };
 }
 
 export async function startAgentRun(
@@ -136,11 +169,7 @@ export async function startAgentRun(
   // in-flight turn — replaceAgentRun would interrupt the running turn. The
   // intercept lives at this layer so it covers every prompt entrypoint.
   const admit = options?.admit;
-  const admitCommand = admit
-    ? () => {
-        if (!admit()) throw new Error("Queued agent message was withdrawn");
-      }
-    : undefined;
+  const admitCommand = prepareOutOfBandAdmission(agentManager, agentId, options);
   if (await agentManager.tryRunOutOfBand(agentId, prompt, options?.runOptions, admitCommand)) {
     options?.onDispatch?.("out_of_band");
     return { disposition: "out_of_band" };
@@ -269,7 +298,7 @@ export interface SendPromptToAgentParams {
   prompt: AgentPromptInput;
   source?: AgentPromptSource;
   messageId?: string;
-  activeTurnBehavior?: ActiveTurnBehavior;
+  activeTurnBehavior?: ActiveTurnBehavior | "reject";
   runOptions?: AgentRunOptions;
   /** Optional mode to set on the agent before the run starts. */
   sessionMode?: string;
@@ -415,6 +444,7 @@ export async function sendPreparedPromptToAgent(
   const record = await params.agentStorage.get(params.agentId);
   let archivedAtToRestore: string | null = null;
   if (record?.archivedAt) {
+    if (params.activeTurnBehavior === "reject") throw new IdleSendRefused("agent_archived");
     if (!unarchive) {
       return { disposition: "turn_started", started: Promise.resolve() };
     }
@@ -438,6 +468,7 @@ export async function sendPreparedPromptToAgent(
     throw error;
   }
 
+  if (params.activeTurnBehavior === "reject") requireIdleSend(params.agentManager, params.agentId);
   if (params.idleOnly && params.agentManager.hasInFlightRun(params.agentId)) {
     throw new AgentTurnBusyError(`Agent ${params.agentId} is running`);
   }

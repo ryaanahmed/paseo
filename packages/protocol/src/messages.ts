@@ -1,3 +1,4 @@
+import { AgentExecutionSchema, AgentExecutionQuerySchema } from "./agent-execution.js";
 import { AgentMessageSchema } from "./agent-message.js";
 import {
   HostsListRequestSchema,
@@ -1547,6 +1548,13 @@ export const FetchRecentProviderSessionsRequestMessageSchema = z.object({
   query: z.string().optional(),
 });
 
+export const AgentExecutionGetRequestSchema = z.object({
+  type: z.literal("agent.execution.get.request"),
+  requestId: z.string(),
+  agentId: z.string().min(1),
+  query: AgentExecutionQuerySchema,
+});
+
 export const FetchAgentRequestMessageSchema = z.object({
   type: z.literal("fetch_agent_request"),
   requestId: z.string(),
@@ -1566,7 +1574,7 @@ export const SendAgentMessageRequestSchema = z.object({
   sessionMode: z.string().optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
   /** queue needs an agent sender. */
-  activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
+  activeTurnBehavior: z.enum([...AgentActiveTurnBehaviorSchema.options, "reject"]).optional(),
   images: z.array(ImageAttachmentSchema).optional(),
   attachments: AgentAttachmentsSchema,
 });
@@ -3641,6 +3649,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProjectListRequestMessageSchema,
   ProjectSuggestionsRequestSchema,
   FetchAgentRequestMessageSchema,
+  AgentExecutionGetRequestSchema,
   DeleteAgentRequestMessageSchema,
   ArchiveAgentRequestMessageSchema,
   CloseItemsRequestMessageSchema,
@@ -4240,6 +4249,9 @@ export const ServerInfoStatusPayloadSchema = z
         timelineFreshnessCheck: z.boolean().optional(),
         explicitEventSubscriptions: z.boolean().optional(),
         ownedSubscriptions: z.boolean().optional(),
+        agentExecutionOutcomes: z.boolean().optional(),
+        agentExecutionLatest: z.boolean().optional(),
+        agentRuntimeRetirement: z.boolean().optional(),
         providerOptionControls: z.boolean().optional(),
         entityMetadata: z.boolean().optional(),
         diffSubscription: z.boolean().optional(),
@@ -5177,6 +5189,15 @@ export const ArchiveWorkspaceResponseMessageSchema = z.object({
     error: z.string().nullable(),
     // An undo stopped this archive before it finished; `error` carries the reason.
     canceled: z.boolean().optional(),
+  }),
+});
+
+export const AgentExecutionGetResponseSchema = z.object({
+  type: z.literal("agent.execution.get.response"),
+  payload: z.object({
+    requestId: z.string(),
+    execution: AgentExecutionSchema.nullable(),
+    error: z.string().nullable(),
   }),
 });
 
@@ -7903,6 +7924,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   LegacyOpenInEditorResponseMessageSchema,
   ArchiveWorkspaceResponseMessageSchema,
   FetchAgentResponseMessageSchema,
+  AgentExecutionGetResponseSchema,
   FetchAgentTimelineResponseMessageSchema,
   AgentTimelineReplacementMessageSchema,
   AgentTimelineSearchResponseMessageSchema,

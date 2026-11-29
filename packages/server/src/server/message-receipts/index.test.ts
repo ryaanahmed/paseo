@@ -76,3 +76,26 @@ test("a send that fails before beforeDispatch can be retried with the same messa
   await requests.send(input);
   expect(sends).toBe(1);
 });
+
+test("a definite idle refusal after writing the pending receipt can retry the same ID", async () => {
+  const { requests, directory } = await fixture();
+  const refusal = new Error("agent_busy");
+  let busy = true;
+  let deliveries = 0;
+  const input = {
+    agentId: "agent",
+    messageId: "brief",
+    request: { activeTurnBehavior: "reject" },
+    refusedBeforeSubmission: (error: unknown) => error === refusal,
+    send: async (beforeDispatch: () => Promise<void>) => {
+      await beforeDispatch();
+      if (busy) throw refusal;
+      deliveries++;
+    },
+  };
+  await expect(requests.send(input)).rejects.toBe(refusal);
+  busy = false;
+  await new MessageReceipts(directory).send(input);
+  await requests.send(input);
+  expect(deliveries).toBe(1);
+});

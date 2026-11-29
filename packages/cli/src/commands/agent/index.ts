@@ -1,3 +1,4 @@
+import { addExecutionOptions, runExecutionCommand } from "./execution.js";
 import { Command } from "commander";
 import { runModeCommand } from "./mode.js";
 import { addArchiveOptions, runArchiveCommand } from "./archive.js";
@@ -63,6 +64,10 @@ export function createAgentCommand(): Command {
 
   addJsonAndDaemonHostOptions(addInspectOptions(agent.command("inspect"))).action(
     withOutput(runInspectCommand),
+  );
+
+  addJsonAndDaemonHostOptions(addExecutionOptions(agent.command("execution"))).action(
+    withOutput(runExecutionCommand),
   );
 
   addJsonAndDaemonHostOptions(addWaitOptions(agent.command("wait"))).action(

@@ -14,7 +14,7 @@ import { join } from "node:path";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentManager } from "./agent-manager.js";
-import { waitForAgentRunStartWithTimeout } from "./agent-prompt.js";
+import { startAgentRun, waitForAgentRunStartWithTimeout } from "./agent-prompt.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
 import type {
   AgentClient,
@@ -203,6 +203,24 @@ async function createRunStartScenario(startDelayMs: number | null): Promise<{
     },
   };
 }
+
+test("reject refuses a pending run before dispatching even an out-of-band command", async () => {
+  const scenario = await createRunStartScenario(null);
+  const outOfBand = vi.spyOn(scenario.agentManager, "tryRunOutOfBand");
+  try {
+    await scenario.startRun();
+    await expect(
+      startAgentRun(scenario.agentManager, scenario.agentId, "/compact", createTestLogger(), {
+        activeTurnBehavior: "reject",
+        replaceRunning: true,
+      }),
+    ).rejects.toThrow("agent_busy");
+    expect(outOfBand).not.toHaveBeenCalled();
+    expect(scenario.agentManager.hasInFlightRun(scenario.agentId)).toBe(true);
+  } finally {
+    await scenario.cleanup();
+  }
+});
 
 test("waiting for a run start outlasts the slowest provider startup budget", async () => {
   // A provider is still allowed to be starting here, so the outer wait must not abort it.

@@ -1,3 +1,4 @@
+import { AgentExecutionStore } from "./agent/agent-execution-store.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { sendPromptToAgent, unarchiveAgentState } from "./agent/agent-prompt.js";
@@ -1024,7 +1025,12 @@ export async function createPaseoDaemon(
     if (git) configureGitProcessPolicy(git);
   });
   const initialAgentManagerState = providerSnapshotManager.getAgentManagerProviderState();
+  const executionStore = new AgentExecutionStore(
+    path.join(config.paseoHome, "runtime", "agent-executions"),
+  );
+  await executionStore.initialize();
   const agentManager = new AgentManager({
+    executionStore,
     pluginLifecycle: pluginRuntime,
     pluginSessions: pluginRuntime,
     clients: initialAgentManagerState.clients,

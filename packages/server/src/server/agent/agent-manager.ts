@@ -1,3 +1,5 @@
+import type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
+import type { AgentExecutionStore } from "./agent-execution-store.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -410,6 +412,7 @@ export interface CreateAgentOptions {
 }
 
 export interface AgentManagerOptions {
+  executionStore?: AgentExecutionStore;
   pluginLifecycle?: PluginLifecycle;
   /** An internal workspace makes every agent created inside it internal. */
   clients?: ProviderClientMap;
@@ -940,6 +943,11 @@ export class AgentManager {
   private readonly foregroundMutationTails = new Map<string, Promise<void>>();
   private readonly replacementMutationTails = new Map<string, Promise<void>>();
   private readonly runs = new AgentRunState();
+  private readonly executionStore?: AgentExecutionStore;
+  private readonly activeExecutions = new Map<
+    string,
+    { executionId: string; turnId: string | null; session: AgentSession }
+  >();
   private readonly subscribers = new Set<SubscriptionRecord>();
   private readonly stopListeners = new Set<(agentId: string) => void>();
   private readonly idFactory: () => string;
@@ -978,6 +986,7 @@ export class AgentManager {
   private acceptingAgentRegistrations = true;
 
   constructor(options: AgentManagerOptions) {
+    this.executionStore = options.executionStore;
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
     this.timelineStore = options.timelineStore ?? new InMemoryAgentTimelineStore();
@@ -1011,6 +1020,27 @@ export class AgentManager {
       providerDefinitions: options.providerDefinitions ?? {},
       clients: options.clients ?? {},
     });
+  }
+
+  getExecution(agentId: string, query: AgentExecutionQuery): Promise<AgentExecution | null> {
+    if (!this.executionStore) throw new Error("agent_execution_unavailable");
+    return this.executionStore.get(agentId, query);
+  }
+
+  private async markExecutionUnknown(agentId: string, errorCode: string): Promise<void> {
+    const execution = this.activeExecutions.get(agentId);
+    if (!execution || !this.executionStore) return;
+    await this.executionStore.update(agentId, execution.executionId, {
+      status: "unknown",
+      errorCode,
+    });
+    this.forgetExecution(agentId, execution.executionId);
+  }
+
+  private forgetExecution(agentId: string, executionId: string): void {
+    if (this.activeExecutions.get(agentId)?.executionId === executionId) {
+      this.activeExecutions.delete(agentId);
+    }
   }
 
   private configurePaseoTools(options: AgentManagerOptions): void {
@@ -2148,6 +2178,7 @@ export class AgentManager {
       // A persisted thread can have only one writer, even when its turn is idle.
       await this.closeReloadedSession(existing.session, agentId);
       await this.drainSessionEvents(agentId);
+      await this.markExecutionUnknown(agentId, "session_closed_without_outcome");
       this.cancelRunningProviderSubagents(agentId);
       this.clearProviderBackgroundWork(agentId);
       closedExisting = this.prepareAgentForClosure(existing, "agent reloaded");
@@ -2428,6 +2459,7 @@ export class AgentManager {
     // native writer, so publishing a resumable closed snapshot would orphan it.
     await agent.session.close();
     await this.drainSessionEvents(agentId);
+    await this.markExecutionUnknown(agentId, "session_closed_without_outcome");
     this.cancelRunningProviderSubagents(agentId);
     // close() drops the session's subscribers before the provider could report an empty list.
     this.clearProviderBackgroundWork(agentId);
@@ -3435,6 +3467,103 @@ export class AgentManager {
     });
   }
 
+  private async prepareExecutionRecord(params: {
+    agent: ActiveManagedAgent;
+    pendingRun: PendingForegroundRun;
+    clientMessageId?: string;
+    executionStore: AgentExecutionStore;
+  }): Promise<void> {
+    const { agent, pendingRun, clientMessageId, executionStore } = params;
+    const agentId = agent.id;
+
+    const startedAt = new Date().toISOString();
+    try {
+      await executionStore.create({
+        agentId,
+        executionId: pendingRun.token,
+        provider: agent.provider,
+        providerSessionId: agent.session.describePersistence()?.sessionId,
+        turnId: null,
+        clientMessageId,
+        status: "starting",
+        startedAt,
+        updatedAt: startedAt,
+      });
+      // This binding outlives the stream observer and its foreground waiter.
+      this.activeExecutions.set(agentId, {
+        executionId: pendingRun.token,
+        turnId: null,
+        session: agent.session,
+      });
+    } catch (error) {
+      this.runs.settleForegroundRun(agentId, pendingRun.token);
+      throw error;
+    }
+  }
+
+  private async handleForegroundTurnStartError(params: {
+    agent: ActiveManagedAgent;
+    pendingRun: PendingForegroundRun;
+    prompt: AgentPromptInput;
+    options?: AgentRunOptions;
+    error: unknown;
+  }): Promise<null> {
+    const { agent, pendingRun, prompt, options, error } = params;
+    const agentId = agent.id;
+    if (error instanceof AgentTurnStartCanceledError) {
+      if (!pendingRun.settled) {
+        if (options?.clientMessageId) {
+          this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "rejected", {
+            messageId: options.clientMessageId,
+          });
+        }
+        await this.handleStreamEvent(agent, {
+          type: "turn_canceled",
+          provider: agent.provider,
+          reason: "interrupted",
+        });
+        this.finalizeForegroundTurn(agent);
+        this.runs.settleForegroundRun(agentId, pendingRun.token);
+      }
+      return null;
+    }
+    if (pendingRun.settled) {
+      throw error;
+    }
+    if (isStaleProviderSessionError(error)) {
+      this.runs.settleForegroundStart(pendingRun, {
+        status: "failed",
+        error: error.message,
+        stale: true,
+      });
+      agent.pendingReplacement = false;
+      if (!agent.activeForegroundTurnId) agent.lifecycle = "idle";
+      this.runs.settleForegroundRun(agentId, pendingRun.token);
+      throw error;
+    }
+    agent.pendingReplacement = false;
+    const errorMsg = error instanceof Error ? error.message : "Failed to start turn";
+    this.runs.settleForegroundStart(pendingRun, { status: "failed", error: errorMsg });
+    try {
+      // A terminal rejection belongs after the submitted prompt even though no provider turn exists.
+      if (options?.clientMessageId) {
+        this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "rejected", {
+          messageId: options.clientMessageId,
+        });
+      }
+      await this.handleStreamEvent(agent, {
+        type: "turn_failed",
+        provider: agent.provider,
+        error: errorMsg,
+      });
+      this.finalizeForegroundTurn(agent);
+    } finally {
+      // A steer waiting on this start is released only once the run is cleared.
+      this.runs.settleForegroundRun(agentId, pendingRun.token);
+    }
+    throw error;
+  }
+
   private async startPendingForegroundTurn(params: {
     agent: ActiveManagedAgent;
     agentId: string;
@@ -3448,65 +3577,49 @@ export class AgentManager {
       this.runs.settleForegroundRun(agentId, pendingRun.token);
       return null;
     }
+    // Disposable daemon helpers leave no durable provider or execution records.
+    const executionStore = agent.internal ? undefined : this.executionStore;
+    if (executionStore) {
+      await this.prepareExecutionRecord({
+        agent,
+        pendingRun,
+        executionStore,
+        clientMessageId: options?.clientMessageId,
+      });
+    }
     try {
+      if (pendingRun.settled) {
+        await executionStore?.update(agentId, pendingRun.token, {
+          status: "unknown",
+          errorCode: "run_settled_before_start",
+        });
+        throw new Error(`Agent ${agentId} run was settled before its turn started`);
+      }
       const result = await agent.session.startTurn(prompt, options);
+      if (executionStore) {
+        const providerSessionId = agent.session.describePersistence()?.sessionId;
+        await executionStore.update(agentId, pendingRun.token, {
+          status: "running",
+          turnId: result.turnId,
+          ...(providerSessionId ? { providerSessionId } : {}),
+        });
+        const execution = this.activeExecutions.get(agentId);
+        if (execution?.executionId === pendingRun.token) execution.turnId = result.turnId;
+      }
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
       }
       return result.turnId;
     } catch (error) {
-      if (error instanceof AgentTurnStartCanceledError) {
-        if (!pendingRun.settled) {
-          if (options?.clientMessageId) {
-            this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "rejected", {
-              messageId: options.clientMessageId,
-            });
-          }
-          await this.handleStreamEvent(agent, {
-            type: "turn_canceled",
-            provider: agent.provider,
-            reason: "interrupted",
-          });
-          this.finalizeForegroundTurn(agent);
-          this.runs.settleForegroundRun(agentId, pendingRun.token);
-        }
-        return null;
-      }
-      if (pendingRun.settled) {
-        throw error;
-      }
-      if (isStaleProviderSessionError(error)) {
-        this.runs.settleForegroundStart(pendingRun, {
-          status: "failed",
-          error: error.message,
-          stale: true,
+      // A rejected provider call can have lost its acknowledgement after acceptance.
+      if (executionStore) {
+        await executionStore.update(agentId, pendingRun.token, {
+          status: "unknown",
+          errorCode: "provider_acceptance_unknown",
         });
-        agent.pendingReplacement = false;
-        if (!agent.activeForegroundTurnId) agent.lifecycle = "idle";
-        this.runs.settleForegroundRun(agentId, pendingRun.token);
-        throw error;
+        this.forgetExecution(agentId, pendingRun.token);
       }
-      agent.pendingReplacement = false;
-      const errorMsg = error instanceof Error ? error.message : "Failed to start turn";
-      this.runs.settleForegroundStart(pendingRun, { status: "failed", error: errorMsg });
-      try {
-        // A terminal rejection belongs after the submitted prompt even though no provider turn exists.
-        if (options?.clientMessageId) {
-          this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "rejected", {
-            messageId: options.clientMessageId,
-          });
-        }
-        await this.handleStreamEvent(agent, {
-          type: "turn_failed",
-          provider: agent.provider,
-          error: errorMsg,
-        });
-        this.finalizeForegroundTurn(agent);
-      } finally {
-        // A steer waiting on this start is released only once the run is cleared.
-        this.runs.settleForegroundRun(agentId, pendingRun.token);
-      }
-      throw error;
+      return this.handleForegroundTurnStartError({ agent, pendingRun, prompt, options, error });
     }
   }
 
@@ -4293,6 +4406,10 @@ export class AgentManager {
         { agentId, kind: run.kind },
         "cancelAgentRun: acknowledged pending turn still active after timeout, clearing it",
       );
+      if (this.executionStore && this.activeExecutions.get(agentId)?.executionId === run.token) {
+        await this.executionStore.update(agentId, run.token, { status: "canceled" });
+        this.forgetExecution(agentId, run.token);
+      }
       this.runs.settleForegroundRun(agentId, run.token);
       if (!agent.pendingReplacement) {
         agent.lifecycle = "idle";
@@ -5505,8 +5622,9 @@ export class AgentManager {
     event: AgentStreamEvent,
     options?: HandleStreamEventOptions,
   ): Promise<boolean> {
+    const fromHistory = options?.fromHistory === true;
     event = limitAgentStreamEventContent(event);
-    const identified = attachManagedTurnIdentity(agent, event, options?.fromHistory === true);
+    const identified = attachManagedTurnIdentity(agent, event, fromHistory);
     event = identified.event;
     const eventTurnId = identified.turnId;
     const isForegroundEvent = agent.activeForegroundTurnId === eventTurnId;
@@ -5521,7 +5639,10 @@ export class AgentManager {
     }
 
     // Only update timestamp for live events, not history replay
-    if (!options?.fromHistory) {
+    if (!fromHistory) {
+      if (this.executionStore && isTurnTerminalEvent(event)) {
+        await this.persistExecutionOutcome(agent, event, eventTurnId);
+      }
       this.touchUpdatedAt(agent);
       if (this.agentStreamCoalescer.handle(agent.id, event)) {
         this.traceCoalescerBuffered(agent, event, eventTurnId);
@@ -5532,11 +5653,7 @@ export class AgentManager {
 
     let terminalDisposition: ActiveTurnTerminalDisposition = "untracked";
     if (isTurnTerminalEvent(event)) {
-      terminalDisposition = this.applyActiveTurnTerminal(
-        agent,
-        eventTurnId,
-        options?.fromHistory === true,
-      );
+      terminalDisposition = this.applyActiveTurnTerminal(agent, eventTurnId, fromHistory);
     }
 
     event = this.settleTurnMetrics({ agent, event, options, terminalDisposition });
@@ -5556,7 +5673,7 @@ export class AgentManager {
       await dispatchPromise;
     }
 
-    if (!options?.fromHistory) {
+    if (!fromHistory) {
       if (isTurnTerminalEvent(event)) {
         this.runs.settleTerminalRun(agent.id, eventTurnId);
         if (isForegroundEvent) {
@@ -5575,6 +5692,39 @@ export class AgentManager {
     this.traceHandleStreamEventEnd(agent, event, eventTurnId, flags);
 
     return flags.shouldNotifyWaiters;
+  }
+
+  private async persistExecutionOutcome(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+    turnId: string | undefined,
+  ): Promise<void> {
+    if (!this.executionStore || !isTurnTerminalEvent(event)) return;
+    const execution = this.activeExecutions.get(agent.id);
+    if (
+      !execution ||
+      execution.session !== agent.session ||
+      !execution.turnId ||
+      execution.turnId !== turnId
+    )
+      return;
+    if (event.type === "turn_completed") {
+      await this.executionStore.update(agent.id, execution.executionId, {
+        status: "completed",
+      });
+    } else if (event.type === "turn_canceled") {
+      await this.executionStore.update(agent.id, execution.executionId, {
+        status: "canceled",
+      });
+    } else if (event.type === "turn_failed") {
+      const errorCode =
+        event.code && /^[A-Za-z0-9_.:-]{1,128}$/.test(event.code) ? event.code : "provider_failure";
+      await this.executionStore.update(agent.id, execution.executionId, {
+        status: "failed",
+        errorCode,
+      });
+    }
+    this.forgetExecution(agent.id, execution.executionId);
   }
 
   private traceHandleStreamEventStart(

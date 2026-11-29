@@ -1,3 +1,4 @@
+import type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
 import {
   DiffStreamRouter,
   DiffSubscriptionError,
@@ -507,7 +508,7 @@ export interface SendMessageOptions {
    * Agent sources default to queue: wait for the running turn to end. Human sources default to
    * interrupt and cannot queue.
    */
-  activeTurnBehavior?: AgentActiveTurnBehavior;
+  activeTurnBehavior?: AgentActiveTurnBehavior | "reject";
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: SendAgentMessageRequest["attachments"];
 }
@@ -3402,6 +3403,32 @@ export class DaemonClient {
     });
   }
 
+  async getAgentExecution(
+    agentId: string,
+    query: AgentExecutionQuery,
+  ): Promise<AgentExecution | null> {
+    if (this.lastServerInfoMessage?.features?.agentExecutionOutcomes !== true) {
+      throw new Error("Update the host to query durable agent execution outcomes.");
+    }
+    if (
+      query.kind === "latest" &&
+      this.lastServerInfoMessage.features.agentExecutionLatest !== true &&
+      // COMPAT(agentExecutionLatest): added in winbox v0.18.1. Drop the old flag after
+      // the peer floor advances past the winbox v0.15.4 fork.
+      this.lastServerInfoMessage.features.agentRuntimeRetirement !== true
+    ) {
+      throw new Error("Update the host to query the latest exact agent execution.");
+    }
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.execution.get.response">({
+        message: { type: "agent.execution.get.request", agentId, query },
+      });
+    if (payload.error) {
+      throw new Error(payload.error);
+    }
+    return payload.execution;
+  }
+
   async fetchAgent(options: FetchAgentOptions): Promise<FetchAgentResult | null>;
   async fetchAgent(agentId: string, requestId?: string): Promise<FetchAgentResult | null>;
   async fetchAgent(
@@ -4347,8 +4374,14 @@ export class DaemonClient {
   /** The behavior to put on the wire for this host. */
   private activeTurnBehaviorForHost(
     options: SendMessageOptions,
-  ): AgentActiveTurnBehavior | undefined {
+  ): SendMessageOptions["activeTurnBehavior"] {
     const requested = options.activeTurnBehavior;
+    if (requested === "reject") {
+      if (this.lastServerInfoMessage?.features?.agentExecutionOutcomes !== true) {
+        throw new Error("Update the host to send without interrupting an active turn.");
+      }
+      return requested;
+    }
     if (!options.sourceAgentId) {
       if (requested === "queue")
         throw new Error('activeTurnBehavior "queue" needs an agent sender (sourceAgentId).');

@@ -2131,6 +2131,8 @@ export class VoiceAssistantWebSocketServer {
         diffSubscription: true,
         binaryChunkingV1: true,
         agentRequestReceipts: true,
+        agentExecutionOutcomes: true,
+        agentExecutionLatest: true,
         workspaceRequestReceipts: true,
         creationLifecycle: true,
         hubAgentRpc: true,
