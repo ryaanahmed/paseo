@@ -47,7 +47,7 @@ export class CheckoutDiffManager {
   constructor(options: {
     logger: pino.Logger;
     paseoHome: string;
-    workspaceGitService: Pick<WorkspaceGitService, "requestWorkingTreeWatch">;
+    workspaceGitService: Pick<WorkspaceGitService, "requestWorkingTreeWatch" | "autoRefresh">;
     workspaceRuntimeStore: WorkspaceRuntimeStore;
   }) {
     this.streams = new DiffSubscriptions(

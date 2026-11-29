@@ -97,6 +97,7 @@ export interface ReconciliationResult {
 }
 
 export interface WorkspaceReconciliationServiceOptions {
+  autoRefresh?: boolean;
   serverId?: string;
   projectRegistry: ProjectRegistry;
   workspaceRegistry: WorkspaceRegistry;
@@ -170,12 +171,14 @@ export class WorkspaceReconciliationService {
   private disposed = false;
   private started = false;
   private reconciling = false;
+  private readonly autoRefresh: boolean;
   // Project roots whose `.git` changed since the last observed pass. A metadata
   // pass reads only these; the periodic full pass covers everything else.
   private readonly changedRoots = new Set<string>();
   private reconcileQueuedMode: "metadata" | "full" | null = null;
 
   constructor(options: WorkspaceReconciliationServiceOptions) {
+    this.autoRefresh = options.autoRefresh ?? true;
     this.directoryInspection =
       options.inspectDirectory ??
       (async (targetPath) => ((await stat(targetPath)).isDirectory() ? "directory" : "missing"));
@@ -203,7 +206,7 @@ export class WorkspaceReconciliationService {
         try {
           // Project creation does not resolve until its root watch is installed,
           // closing the git-init race for newly added empty projects.
-          await this.syncProjectRootWatches();
+          if (this.autoRefresh) await this.syncProjectRootWatches();
           if (this.disposed) return;
           if (mutation.kind === "upsert" && mutation.project && !mutation.project.archivedAt) {
             this.onProjectUpdate?.({ kind: "upsert", project: mutation.project });
@@ -214,6 +217,7 @@ export class WorkspaceReconciliationService {
           this.logger.warn({ err: error }, "Project reconciliation mutation handling failed");
         }
       }) ?? null;
+    if (!this.autoRefresh) return;
     await this.syncProjectRootWatches();
     this.rescanTimer = this.clock.setInterval(
       () => this.reconcileObservedGitMetadata("full"),

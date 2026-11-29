@@ -187,6 +187,7 @@ class ObservedPlacements {
   constructor(
     private readonly specs: ProjectSpec[],
     realGit = false,
+    autoRefresh = true,
   ) {
     cleanupPaths.push(this.home);
     const logger = createTestLogger();
@@ -206,6 +207,7 @@ class ObservedPlacements {
       return { close: () => (watch.closed = true) };
     };
     this.service = new WorkspaceReconciliationService({
+      autoRefresh,
       projectRegistry: this.projects,
       workspaceRegistry: this.workspaces,
       workspaceGitService: { getCheckout: async (cwd, options) => this.readCheckout(cwd, options) },
@@ -460,6 +462,21 @@ function threeProjects(worktreeCount: number): ProjectSpec[] {
 }
 
 describe("observed workspace placement", () => {
+  test("manual mode publishes registry mutations without observing Git", async () => {
+    const observed = new ObservedPlacements([], false, false);
+    try {
+      await observed.start();
+      await observed.add({ id: "new", root: "new" });
+      await observed.advanceBy(120_000);
+      expect(observed.watchedRoots()).toEqual([]);
+      expect(observed.gitReads).toBe(0);
+      expect(observed.projectUpdates).toEqual([
+        { kind: "upsert", project: expect.objectContaining({ projectId: "new" }) },
+      ]);
+    } finally {
+      observed.dispose();
+    }
+  });
   test("installs and publishes a new project before add resolves without Git feedback", async () => {
     const observed = new ObservedPlacements([]);
     await observed.start();

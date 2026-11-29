@@ -15,6 +15,15 @@ import { loadPersistedConfig } from "./persisted-config.js";
 
 const roots: string[] = [];
 
+test("repository refresh defaults to automatic and accepts manual mode", () => {
+  const home = "/isolated";
+  expect(resolveConfigFromPersisted(home, {}, { env: {} }).repositoryAutoRefresh).toBe(true);
+  expect(
+    resolveConfigFromPersisted(home, { daemon: { repositoryAutoRefresh: false } }, { env: {} })
+      .repositoryAutoRefresh,
+  ).toBe(false);
+});
+
 describe("server config", () => {
   afterEach(async () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));

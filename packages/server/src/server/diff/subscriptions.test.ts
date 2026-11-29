@@ -19,11 +19,12 @@ import {
   resolveGitProcessPolicy,
 } from "../../utils/git-process-scheduler.js";
 
-async function createObservedWorktreeDiff(prefix: string) {
+async function createObservedWorktreeDiff(prefix: string, autoRefresh = true) {
   const cwd = await mkdtemp(join(tmpdir(), prefix));
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   const observer = createFileObserver();
   const subscriptions = new DiffSubscriptions({
+    autoRefresh,
     async requestWorkingTreeWatch(root, onChange) {
       const watch = await observer.subscribe(root, () => onChange(), {
         ignore: [join(root, ".git")],
@@ -64,6 +65,39 @@ async function createObservedWorktreeDiff(prefix: string) {
     },
   };
 }
+
+test("manual diff subscriptions read fresh Git state without installing observers", async () => {
+  const fixture = await createObservedWorktreeDiff("diff-manual-", false);
+  const first: DiffFrame[] = [];
+  const second: DiffFrame[] = [];
+  try {
+    const old = await fixture.subscriptions.subscribe(fixture.compare, async (frame) => {
+      first.push(frame);
+    });
+    await old.start();
+    await writeFile(join(fixture.cwd, "docs", "0.ts"), "export const value = 999;\n");
+    const fresh = await fixture.subscriptions.subscribe(fixture.compare, async (frame) => {
+      second.push(frame);
+    });
+    await fresh.start();
+
+    expect(fixture.subscriptions.getMetrics()).toMatchObject({
+      metadataObservers: 0,
+      computations: 2,
+    });
+    expect(first[0]).toMatchObject({ opcode: DiffOpcode.Begin, baseRevision: 0 });
+    expect(second[0]).toMatchObject({
+      opcode: DiffOpcode.Begin,
+      baseRevision: 0,
+      entries: expect.arrayContaining([expect.objectContaining({ path: "docs/0.ts" })]),
+    });
+    expect(first.filter((frame) => frame.opcode === DiffOpcode.End)).toHaveLength(1);
+    await fresh.release();
+    await old.release();
+  } finally {
+    await fixture.close();
+  }
+});
 
 test("a cold worktree diff over existing files is complete at its first revision", async () => {
   const fixture = await createObservedWorktreeDiff("diff-cold-revision-");

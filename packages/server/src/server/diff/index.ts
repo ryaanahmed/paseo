@@ -76,11 +76,14 @@ export class DiffSubscriptions {
   private targets = new Map<string, Target>();
   private dependencies: DiffDependencyObserver;
   private computations = 0;
+  private readonly autoRefresh: boolean;
+  private nextManualRead = 0;
   private highlightCalls = 0;
   constructor(
-    workspaceGit: Pick<WorkspaceGitService, "requestWorkingTreeWatch">,
+    workspaceGit: Pick<WorkspaceGitService, "requestWorkingTreeWatch" | "autoRefresh">,
     logger?: Pick<Logger, "warn">,
   ) {
+    this.autoRefresh = workspaceGit.autoRefresh ?? true;
     this.dependencies = new DiffDependencyObserver(workspaceGit, logger);
   }
   getMetrics() {
@@ -130,16 +133,19 @@ export class DiffSubscriptions {
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,
     };
-    const key = JSON.stringify([
-      compare.cwd,
-      compare.checkoutBase
-        ? ["checkout", JSON.stringify(compare.checkoutBase)]
-        : endpointKey(compare.base),
-      endpointKey(compare.head),
-      compare.mergeBase,
-      compare.ignoreWhitespace,
-      compare.highlight,
-    ]);
+    // Without observation, each new subscription needs a fresh baseline.
+    const key = this.autoRefresh
+      ? JSON.stringify([
+          compare.cwd,
+          compare.checkoutBase
+            ? ["checkout", JSON.stringify(compare.checkoutBase)]
+            : endpointKey(compare.base),
+          endpointKey(compare.head),
+          compare.mergeBase,
+          compare.ignoreWhitespace,
+          compare.highlight,
+        ])
+      : String(this.nextManualRead++);
     let target = this.targets.get(key);
     if (!target) {
       target = {
@@ -167,27 +173,28 @@ export class DiffSubscriptions {
       this.targets.set(key, target);
       const captured = target;
       try {
-        target.opening = this.dependencies
-          .declareDependencies(
-            {
-              cwd: compare.cwd,
-              movingRevision: [compare.base, compare.head].some(
-                (endpoint) => endpoint.kind === "rev" && isMovingRevision(endpoint.rev),
-              ),
-              checkoutBase: compare.checkoutBase,
-              getRevisions: () => captured.revisions,
-              index: compare.base.kind === "index" || compare.head.kind !== "rev",
-              worktree: compare.head.kind === "worktree",
-            },
-            (kind) => {
-              if (kind === "interpretation") this.invalidateInterpretation(captured);
-              else this.invalidate(captured);
-            },
-          )
-          .then((dependencies) => {
-            captured.dependencies = dependencies;
-            return undefined;
-          });
+        if (this.autoRefresh)
+          target.opening = this.dependencies
+            .declareDependencies(
+              {
+                cwd: compare.cwd,
+                movingRevision: [compare.base, compare.head].some(
+                  (endpoint) => endpoint.kind === "rev" && isMovingRevision(endpoint.rev),
+                ),
+                checkoutBase: compare.checkoutBase,
+                getRevisions: () => captured.revisions,
+                index: compare.base.kind === "index" || compare.head.kind !== "rev",
+                worktree: compare.head.kind === "worktree",
+              },
+              (kind) => {
+                if (kind === "interpretation") this.invalidateInterpretation(captured);
+                else this.invalidate(captured);
+              },
+            )
+            .then((dependencies) => {
+              captured.dependencies = dependencies;
+              return undefined;
+            });
       } catch (error) {
         this.targets.delete(key);
         throw error;

@@ -243,6 +243,7 @@ export interface WorkspaceGitRuntimeSnapshot {
 }
 
 export interface WorkspaceGitService {
+  readonly autoRefresh?: boolean;
   registerWorkspace(
     params: { cwd: string },
     listener: WorkspaceGitListener,
@@ -468,6 +469,7 @@ interface WorkspaceGitServiceDependencies {
 }
 
 interface WorkspaceGitServiceOptions {
+  autoRefresh?: boolean;
   logger: pino.Logger;
   paseoHome: string;
   worktreesRoot?: string;
@@ -708,6 +710,7 @@ function resolveWorkspaceGitServiceDeps(
 }
 
 export class WorkspaceGitServiceImpl implements WorkspaceGitService {
+  readonly autoRefresh: boolean;
   private readonly logger: pino.Logger;
   private readonly paseoHome: string;
   private readonly worktreesRoot: string | undefined;
@@ -766,6 +769,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private readonly checkoutDiffCache = new CheckoutDiffCache(() => this.deps.now().getTime());
   private watcherErrorCallbackCount = 0;
   constructor(options: WorkspaceGitServiceOptions) {
+    this.autoRefresh = options.autoRefresh ?? true;
     this.logger = options.logger.child({ module: "workspace-git-service" });
     this.paseoHome = options.paseoHome;
     this.worktreesRoot = options.worktreesRoot;
@@ -797,6 +801,12 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const target = this.ensureWorkspaceTarget(cwd);
     this.cancelWorkspaceRelease(target);
     target.listeners.add(listener);
+    if (this.autoRefresh) this.observeWorkspace(target);
+
+    return { unsubscribe: () => this.removeWorkspaceListener(cwd, listener) };
+  }
+
+  private observeWorkspace(target: WorkspaceGitTarget): void {
     if (target.folderMissing) {
       void this.resumeWorkspaceIfFolderRestored(target);
     }
@@ -807,12 +817,6 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       this.scheduleInitialWorkspaceRefresh(target);
     }
     this.scheduleWorkspaceObservationSetup(target);
-
-    return {
-      unsubscribe: () => {
-        this.removeWorkspaceListener(cwd, listener);
-      },
-    };
   }
 
   onSnapshotUpdated(listener: WorkspaceGitSnapshotUpdatedListener): WorkspaceGitSubscription {
@@ -887,6 +891,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     this.assertNotDisposed();
     cwd = resolve(cwd);
     const request = this.normalizeRefreshRequest(options, "getSnapshot");
+    if (!this.autoRefresh) request.force = true;
     const target = this.ensureWorkspaceTarget(cwd);
     // Restoration clears folderMissing before the fresh snapshot is ready.
     if (target.folderRestorePromise) {
@@ -970,6 +975,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       cwd: normalizedCwd,
       compare: normalizedOptions,
       ...readOptions,
+      ...(!this.autoRefresh ? { force: true } : {}),
       load: (signal) =>
         this.deps.getCheckoutDiff(
           normalizedCwd,
@@ -1156,6 +1162,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   ): Promise<{ repoRoot: string | null; unsubscribe: () => void }> {
     this.assertNotDisposed();
     cwd = resolve(cwd);
+    if (!this.autoRefresh)
+      return { repoRoot: await this.resolveCheckoutWatchRoot(cwd), unsubscribe: () => {} };
     const target = await this.ensureWorkingTreeWatchTarget(cwd);
     target.listeners.add(onChange);
 
@@ -1169,6 +1177,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
 
   scheduleRefreshForCwd(cwd: string): void {
     this.assertNotDisposed();
+    if (!this.autoRefresh) return;
     cwd = resolve(cwd);
     const target = this.workspaceTargets.get(cwd);
     if (!target) {
@@ -1183,6 +1192,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
 
   onWorkspaceStateMayHaveChanged(cwd: string): void {
     this.assertNotDisposed();
+    if (!this.autoRefresh) return;
     const normalizedCwd = resolve(cwd);
     const target = this.workspaceTargets.get(normalizedCwd);
     if (!target || target.closed) {
@@ -1565,6 +1575,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
 
   private isActiveObservedWorkspaceTarget(target: WorkspaceGitTarget): boolean {
     return (
+      this.autoRefresh &&
       !target.closed &&
       !target.folderMissing &&
       target.listeners.size > 0 &&

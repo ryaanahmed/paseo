@@ -541,6 +541,42 @@ describe("WorkspaceGitServiceImpl", () => {
     vi.useRealTimers();
   });
 
+  test("manual refresh leaves subscriptions passive and reads current checkout facts", async () => {
+    const deps = buildDefaultTestServiceDeps();
+    deps.getCheckoutWorktreeState.mockResolvedValue({ isDirty: false, diffStat: null });
+    const service = new WorkspaceGitServiceImpl({
+      logger: createLogger() as unknown as pino.Logger,
+      paseoHome: process.env.PASEO_HOME ?? REPO_CWD,
+      autoRefresh: false,
+      deps,
+    });
+    const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
+    try {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(deps.getCheckoutSnapshotFacts).not.toHaveBeenCalled();
+      expect(deps.subscribe).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      expect((await service.getSnapshot(REPO_CWD, { includeForge: false })).git.currentBranch).toBe(
+        "main",
+      );
+      deps.getCheckoutSnapshotFacts.mockResolvedValue({
+        ...createCheckoutSnapshotFacts(REPO_CWD),
+        currentBranch: "changed",
+      });
+      deps.getCheckoutStatus.mockResolvedValue(
+        createCheckoutStatus(REPO_CWD, { currentBranch: "changed" }),
+      );
+      expect((await service.getSnapshot(REPO_CWD, { includeForge: false })).git.currentBranch).toBe(
+        "changed",
+      );
+      expect(deps.subscribe).not.toHaveBeenCalled();
+    } finally {
+      subscription.unsubscribe();
+      await service.dispose();
+    }
+  });
+
   test("registerWorkspace returns a subscription without an initial snapshot contract", async () => {
     const service = createService();
     const workspaceRuntimeStore = createWorkspaceRuntimeStore();
