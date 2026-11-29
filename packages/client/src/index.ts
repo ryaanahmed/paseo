@@ -1,4 +1,9 @@
-import type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
+import type {
+  AgentExecution,
+  AgentExecutionQuery,
+  AgentRuntimeRetireInput,
+  AgentRuntimeRetireResult,
+} from "@getpaseo/protocol/agent-execution";
 export type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
 import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 export type { TerminalReplayEvent, TerminalStreamEvent } from "./terminal-stream-router.js";
@@ -409,6 +414,8 @@ export interface PaseoAgentBackgroundWorkSubscribeOptions {
 export interface PaseoAgentHandle {
   /** Reads one exact execution record by execution ID, submission ID, or latest start. */
   execution(query: AgentExecutionQuery): Promise<AgentExecution | null>;
+  /** Dispose an exact settled runtime while preserving the conversation. */
+  retireRuntime(expected: AgentRuntimeRetireInput): Promise<AgentRuntimeRetireResult>;
   readonly id: string;
   readonly address: AgentAddress;
   /**
@@ -474,6 +481,7 @@ export interface PaseoAgentHandle {
 }
 
 export interface PaseoAgentActions {
+  supportsRuntimeRetirement(): boolean;
   list(options: PaseoAgentListOptions & { subscribe: {} }): Promise<
     PaseoAgentListResult & {
       subscriptionId: string;
@@ -875,6 +883,8 @@ export function createPaseoApi(
       subscribe: listenWorkspaces,
     },
     agents: {
+      supportsRuntimeRetirement: () =>
+        daemonClient.getLastServerInfoMessage()?.features?.agentRuntimeRetirement === true,
       list: listAgents,
       ref: (agent) => createAgentHandle(agent),
       create: (options) => createAgent(options),
@@ -1163,6 +1173,7 @@ function createAgentHandleFactory(
         return result;
       },
       execution: (query) => daemonClient.getAgentExecution(id, query),
+      retireRuntime: (expected) => daemonClient.retireAgentRuntime(id, expected),
       send: async (text, options) => {
         await daemonClient.sendAgentMessage(id, text, options);
       },

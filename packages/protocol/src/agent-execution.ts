@@ -22,3 +22,21 @@ export const AgentExecutionQuerySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("submission"), clientMessageId: z.string().min(1) }),
 ]);
 export type AgentExecutionQuery = z.infer<typeof AgentExecutionQuerySchema>;
+
+// Runtime disposal is conditional on an exact settled execution and retained ownership.
+export const AgentRuntimeRetireInputSchema = z.object({
+  executionId: z.string().min(1),
+  clientMessageId: z.string().min(1).nullable(),
+  turnId: z.string().min(1),
+  parentAgentId: z.string().nullable(),
+  cwd: z.string().min(1),
+});
+export type AgentRuntimeRetireInput = z.infer<typeof AgentRuntimeRetireInputSchema>;
+export const AgentRuntimeRetireResultSchema = z.object({
+  agentId: z.string(),
+  executionId: z.string(),
+  retiredAt: z.string(),
+  alreadyClosed: z.boolean(),
+  physicalCloseProven: z.boolean(),
+});
+export type AgentRuntimeRetireResult = z.infer<typeof AgentRuntimeRetireResultSchema>;

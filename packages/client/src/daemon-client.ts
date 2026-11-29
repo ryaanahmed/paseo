@@ -1,4 +1,9 @@
-import type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
+import type {
+  AgentExecution,
+  AgentExecutionQuery,
+  AgentRuntimeRetireInput,
+  AgentRuntimeRetireResult,
+} from "@getpaseo/protocol/agent-execution";
 import {
   DiffStreamRouter,
   DiffSubscriptionError,
@@ -3401,6 +3406,22 @@ export class DaemonClient {
       requestId,
       message: { type: "workspace.setup.run.request", workspaceId },
     });
+  }
+
+  async retireAgentRuntime(
+    agentId: string,
+    expected: AgentRuntimeRetireInput,
+  ): Promise<AgentRuntimeRetireResult> {
+    if (this.lastServerInfoMessage?.features?.agentRuntimeRetirement !== true) {
+      throw new Error("Update the host to retire idle agent runtimes.");
+    }
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.runtime.retire.response">({
+        message: { type: "agent.runtime.retire.request", agentId, expected },
+      });
+    if (payload.error || !payload.result)
+      throw new Error(payload.error ?? "Missing runtime retirement result");
+    return payload.result;
   }
 
   async getAgentExecution(

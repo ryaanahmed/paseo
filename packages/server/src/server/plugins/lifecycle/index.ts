@@ -1,3 +1,4 @@
+import { AgentRuntimeRetireInputSchema } from "@getpaseo/protocol/agent-execution";
 import { validateBranchSlug } from "@getpaseo/protocol/branch-slug";
 import {
   createLifecycleRegistration,
@@ -108,6 +109,10 @@ const beforeSchemas = {
     // A plugin built before the field may omit it from its result; it can't change it.
     .extend({ workspaceId: z.string().nullable().optional() })
     .strict(),
+  "agent.runtime_release.before": AgentRuntimeRetireInputSchema.extend({
+    agentId: z.string(),
+    physicalCloseProven: z.boolean(),
+  }).strict(),
   "agent.open.before": z
     .object({
       agentId: z.string(),
@@ -344,6 +349,12 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
   output: unknown,
 ): Promise<PluginWireBeforeRequests[Name]> {
   const result = validateBeforeRequest(name, output);
+  if (
+    name === "agent.runtime_release.before" &&
+    JSON.stringify(validateBeforeRequest(name, input)) !== JSON.stringify(result)
+  ) {
+    throw new Error("agent.runtime_release hooks cannot change disposal identity");
+  }
   if (name === "agent.open.before") {
     const previous = beforeSchemas["agent.open.before"].parse(input);
     const next = beforeSchemas["agent.open.before"].parse(result);

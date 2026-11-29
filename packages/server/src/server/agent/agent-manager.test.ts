@@ -2506,6 +2506,87 @@ test("durable execution distinguishes a reused provider turn ID after session re
   }
 });
 
+test("runtime retirement closes only the current settled session and retains its record", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "agent-retirement-"));
+  const registry = new AgentStorage(join(directory, "agents"), logger);
+  const executionStore = new AgentExecutionStore(join(directory, "executions"));
+  const manager = new AgentManager({
+    executionStore,
+    registry,
+    clients: { codex: new TestAgentClient() },
+    logger,
+  });
+  const agent = await manager.createAgent({ provider: "codex", cwd: directory }, undefined, {
+    workspaceId: undefined,
+  });
+  try {
+    const execution = {
+      agentId: agent.id,
+      executionId: "settled",
+      provider: "codex" as const,
+      providerSessionId: agent.persistence?.sessionId,
+      turnId: "settled-turn",
+      clientMessageId: "settled-message",
+      status: "completed" as const,
+      startedAt: "2026-11-29T12:00:00.000Z",
+      updatedAt: "2026-11-29T12:01:00.000Z",
+    };
+    await executionStore.create(execution);
+    const expected = {
+      executionId: execution.executionId,
+      turnId: execution.turnId,
+      clientMessageId: execution.clientMessageId,
+      parentAgentId: null,
+      cwd: directory,
+    };
+    await expect(
+      manager.retireAgentRuntime(agent.id, { ...expected, turnId: "stale" }, () => false),
+    ).rejects.toThrow("agent_runtime_retirement_execution_changed");
+    await expect(manager.retireAgentRuntime(agent.id, expected, () => true)).rejects.toThrow(
+      "agent_runtime_retirement_busy",
+    );
+    expect(manager.getAgent(agent.id)?.session).toBeTruthy();
+
+    await expect(
+      manager.retireAgentRuntime(agent.id, expected, () => false),
+    ).resolves.toMatchObject({
+      agentId: agent.id,
+      executionId: execution.executionId,
+      physicalCloseProven: true,
+      alreadyClosed: false,
+    });
+    expect(manager.getAgent(agent.id)).toBeNull();
+    const saved = await registry.get(agent.id);
+    expect(saved?.lastStatus).toBe("closed");
+    expect(saved?.archivedAt).toBeUndefined();
+    expect(saved?.persistence?.sessionId).toBe(execution.providerSessionId);
+    expect(await manager.getExecution(agent.id, { kind: "latest" })).toEqual(execution);
+    await expect(
+      manager.retireAgentRuntime(agent.id, expected, () => false),
+    ).resolves.toMatchObject({
+      physicalCloseProven: true,
+      alreadyClosed: true,
+    });
+
+    const restarted = new AgentManager({
+      executionStore: new AgentExecutionStore(join(directory, "executions")),
+      registry,
+      clients: { codex: new TestAgentClient() },
+      logger,
+    });
+    await expect(
+      restarted.retireAgentRuntime(agent.id, expected, () => false),
+    ).resolves.toMatchObject({
+      physicalCloseProven: false,
+      alreadyClosed: true,
+    });
+  } finally {
+    await manager.closeAgent(agent.id);
+    await manager.flush();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("durable execution survives the foreground observer closing before completion", async () => {
   const directory = mkdtempSync(join(tmpdir(), "agent-execution-observer-"));
   const session = new SteeringTestSession({ provider: "codex", cwd: directory });

@@ -3363,6 +3363,8 @@ export class Session {
 
   private dispatchAgentControlMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     switch (msg.type) {
+      case "agent.runtime.retire.request":
+        return this.handleRetireAgentRuntime(msg);
       case "delete_agent_request":
         return this.handleDeleteAgentRequest(msg.agentId, msg.requestId);
       case "archive_agent_request":
@@ -8724,6 +8726,29 @@ export class Session {
           markedAgentId,
           success: false,
           error: message,
+        },
+      });
+    }
+  }
+
+  private async handleRetireAgentRuntime(
+    msg: Extract<SessionInboundMessage, { type: "agent.runtime.retire.request" }>,
+  ): Promise<void> {
+    try {
+      const result = await this.agentManager.retireAgentRuntime(msg.agentId, msg.expected, () =>
+        this.agentMessages.hasPending(msg.agentId),
+      );
+      this.emit({
+        type: "agent.runtime.retire.response",
+        payload: { requestId: msg.requestId, result, error: null },
+      });
+    } catch (error) {
+      this.emit({
+        type: "agent.runtime.retire.response",
+        payload: {
+          requestId: msg.requestId,
+          result: null,
+          error: error instanceof Error ? error.message : String(error),
         },
       });
     }

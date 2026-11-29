@@ -1,3 +1,4 @@
+import type { AgentRuntimeRetireInput } from "@getpaseo/protocol/agent-execution";
 import type { AgentToolDefinition } from "./agent-tools.js";
 import type {
   AgentPermissionRequest,
@@ -181,6 +182,10 @@ export interface PluginHookEvents {
 }
 
 export interface PluginHookRequests {
+  "agent.runtime_release.before": AgentRuntimeRetireInput & {
+    agentId: string;
+    physicalCloseProven: boolean;
+  };
   "worktree.create.before": PluginWorktreeCreateRequest;
   "agent.create.before": {
     config: AgentSessionConfig;
@@ -270,6 +275,7 @@ export const pluginHookRegistry = {
   "agent.create.before": { waits: true },
   "agent.create.after": { waits: false },
   "agent.open.before": { waits: true },
+  "agent.runtime_release.before": { waits: true },
   "agent.close.after": { waits: false },
   "agent.archive.after": { waits: false },
   "agent.turn.before": { waits: false },

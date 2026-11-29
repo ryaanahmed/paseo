@@ -1,4 +1,9 @@
-import { AgentExecutionSchema, AgentExecutionQuerySchema } from "./agent-execution.js";
+import {
+  AgentExecutionSchema,
+  AgentExecutionQuerySchema,
+  AgentRuntimeRetireInputSchema,
+  AgentRuntimeRetireResultSchema,
+} from "./agent-execution.js";
 import { AgentMessageSchema } from "./agent-message.js";
 import {
   HostsListRequestSchema,
@@ -967,6 +972,7 @@ export const AgentSnapshotPayloadSchema = z.object({
   lastUserMessageAt: z.string().nullable(),
   status: AgentStatusSchema,
   backgroundWork: AgentBackgroundWorkSummarySchema.optional(),
+  runtimeLoaded: z.boolean().optional(),
   activeTurn: AgentActiveTurnPayloadSchema.nullable().optional(),
   capabilities: AgentCapabilityFlagsSchema,
   currentModeId: z.string().nullable(),
@@ -1548,6 +1554,12 @@ export const FetchRecentProviderSessionsRequestMessageSchema = z.object({
   query: z.string().optional(),
 });
 
+export const AgentRuntimeRetireRequestSchema = z.object({
+  type: z.literal("agent.runtime.retire.request"),
+  requestId: z.string(),
+  agentId: z.string().min(1),
+  expected: AgentRuntimeRetireInputSchema,
+});
 export const AgentExecutionGetRequestSchema = z.object({
   type: z.literal("agent.execution.get.request"),
   requestId: z.string(),
@@ -3650,6 +3662,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProjectSuggestionsRequestSchema,
   FetchAgentRequestMessageSchema,
   AgentExecutionGetRequestSchema,
+  AgentRuntimeRetireRequestSchema,
   DeleteAgentRequestMessageSchema,
   ArchiveAgentRequestMessageSchema,
   CloseItemsRequestMessageSchema,
@@ -5189,6 +5202,15 @@ export const ArchiveWorkspaceResponseMessageSchema = z.object({
     error: z.string().nullable(),
     // An undo stopped this archive before it finished; `error` carries the reason.
     canceled: z.boolean().optional(),
+  }),
+});
+
+export const AgentRuntimeRetireResponseSchema = z.object({
+  type: z.literal("agent.runtime.retire.response"),
+  payload: z.object({
+    requestId: z.string(),
+    result: AgentRuntimeRetireResultSchema.nullable(),
+    error: z.string().nullable(),
   }),
 });
 
@@ -7925,6 +7947,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ArchiveWorkspaceResponseMessageSchema,
   FetchAgentResponseMessageSchema,
   AgentExecutionGetResponseSchema,
+  AgentRuntimeRetireResponseSchema,
   FetchAgentTimelineResponseMessageSchema,
   AgentTimelineReplacementMessageSchema,
   AgentTimelineSearchResponseMessageSchema,

@@ -1,4 +1,9 @@
-import type { AgentExecution, AgentExecutionQuery } from "@getpaseo/protocol/agent-execution";
+import type {
+  AgentExecution,
+  AgentExecutionQuery,
+  AgentRuntimeRetireInput,
+  AgentRuntimeRetireResult,
+} from "@getpaseo/protocol/agent-execution";
 import type { AgentExecutionStore } from "./agent-execution-store.js";
 import type {
   AttachedAgentTool,
@@ -964,6 +969,8 @@ export class AgentManager {
     { readonly openedAt: number }
   >();
   private readonly collectingRuntimes = new Set<string>();
+  private readonly retiringRuntimes = new Set<string>();
+  private readonly successfulRuntimeRetirements = new Map<string, string>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
@@ -2400,6 +2407,14 @@ export class AgentManager {
 
   private runtimeHasNoPendingWork(agent: LiveManagedAgent): boolean {
     return (
+      this.runtimeIsQuiescent(agent) &&
+      (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
+      !this.foregroundMutationTails.has(agent.id)
+    );
+  }
+
+  private runtimeIsQuiescent(agent: LiveManagedAgent): boolean {
+    return (
       agent.lifecycle === "idle" &&
       !agent.internal &&
       agent.activeForegroundTurnId === null &&
@@ -2407,12 +2422,116 @@ export class AgentManager {
       !agent.pendingReplacement &&
       agent.pendingPermissions.size === 0 &&
       agent.inFlightPermissionResponses.size === 0 &&
-      (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
-      !this.foregroundMutationTails.has(agent.id) &&
       !this.replacementMutationTails.has(agent.id) &&
       !this.sessionEventTails.has(agent.id) &&
       !this.providerSubagents.list(agent.id).some((child) => child.status === "running")
     );
+  }
+
+  private async verifyRetirementIdentity(agentId: string, expected: AgentRuntimeRetireInput) {
+    // Validate durable execution and ownership before inspecting queue and runtime custody.
+    const execution = await this.getExecution(agentId, {
+      kind: "execution",
+      executionId: expected.executionId,
+    });
+    const latest = await this.executionStore?.latest(agentId);
+    if (
+      !execution ||
+      execution.executionId !== expected.executionId ||
+      (execution.clientMessageId ?? null) !== expected.clientMessageId ||
+      execution.turnId !== expected.turnId ||
+      latest?.executionId !== execution.executionId ||
+      !["completed", "failed", "canceled"].includes(execution.status)
+    ) {
+      throw new Error("agent_runtime_retirement_execution_changed");
+    }
+    const record = await this.requireRegistry().get(agentId);
+    if (
+      !record ||
+      record.cwd !== expected.cwd ||
+      getParentAgentIdFromLabels(record.labels) !== expected.parentAgentId
+    ) {
+      throw new Error("agent_runtime_retirement_ownership_changed");
+    }
+    return { execution, record };
+  }
+
+  retireAgentRuntime(
+    agentId: string,
+    expected: AgentRuntimeRetireInput,
+    hasPendingDelivery: () => boolean,
+  ): Promise<AgentRuntimeRetireResult> {
+    return this.runLifecycleMutation(agentId, () =>
+      this.runForegroundMutation(agentId, async () => {
+        this.retiringRuntimes.add(agentId);
+        try {
+          const { execution, record } = await this.verifyRetirementIdentity(agentId, expected);
+          const session = this.agents.get(agentId);
+          if (hasPendingDelivery()) throw new Error("agent_runtime_retirement_busy");
+          if (session) {
+            await this.closeExactIdleRuntime({
+              session,
+              expected,
+              execution,
+              archived: Boolean(record.archivedAt),
+              hasPendingDelivery,
+            });
+            this.successfulRuntimeRetirements.set(agentId, execution.executionId);
+          }
+          const physicalCloseProven =
+            this.successfulRuntimeRetirements.get(agentId) === execution.executionId;
+          await this.pluginLifecycle?.before("agent.runtime_release.before", {
+            ...expected,
+            agentId,
+            physicalCloseProven,
+          });
+          return {
+            agentId,
+            executionId: execution.executionId,
+            retiredAt: new Date().toISOString(),
+            alreadyClosed: !session,
+            physicalCloseProven,
+          };
+        } finally {
+          this.retiringRuntimes.delete(agentId);
+        }
+      }),
+    );
+  }
+
+  private async closeExactIdleRuntime(input: {
+    session: LiveManagedAgent;
+    expected: AgentRuntimeRetireInput;
+    execution: AgentExecution;
+    archived: boolean;
+    hasPendingDelivery: () => boolean;
+  }): Promise<void> {
+    const { session, expected, execution, archived, hasPendingDelivery } = input;
+    const agentId = session.id;
+    if (
+      session.cwd !== expected.cwd ||
+      getParentAgentIdFromLabels(session.labels) !== expected.parentAgentId ||
+      !execution.providerSessionId ||
+      session.persistence?.sessionId !== execution.providerSessionId
+    ) {
+      throw new Error("agent_runtime_retirement_ownership_changed");
+    }
+
+    const canClose = () =>
+      !archived &&
+      !hasPendingDelivery() &&
+      this.agents.get(agentId) === session &&
+      this.runtimeIsQuiescent(session);
+    await this.drainSessionEvents(agentId);
+    if (
+      !canClose() ||
+      (session.session.canStopRuntime && !(await session.session.canStopRuntime()))
+    ) {
+      throw new Error("agent_runtime_retirement_busy");
+    }
+    if (!(await this.closeAgentRuntime(agentId, canClose))) {
+      throw new Error("agent_runtime_retirement_busy");
+    }
   }
 
   closeAgent(agentId: string): Promise<void> {
@@ -3361,7 +3480,7 @@ export class AgentManager {
     onAccepted?: () => void,
   ): Promise<boolean> {
     const agent = await this.findOutOfBandRecipient(agentId);
-    if (!agent) return false;
+    if (!agent || this.retiringRuntimes.has(agentId)) return false;
     // Providers parse slash commands from the raw text, so a command another agent sent
     // must reach them without its sender envelope.
     const agentMessage = typeof prompt === "string" ? parseAgentMessage(prompt) : null;
@@ -3409,7 +3528,7 @@ export class AgentManager {
 
   private async findOutOfBandRecipient(agentId: string): Promise<ActiveManagedAgent | null> {
     const live = this.agents.get(agentId);
-    const collecting = this.collectingRuntimes.has(agentId);
+    const collecting = this.collectingRuntimes.has(agentId) || this.retiringRuntimes.has(agentId);
     if (live?.session && !collecting && !this.historySessions.has(live.session)) {
       return live;
     }
@@ -3712,7 +3831,11 @@ export class AgentManager {
     options?: AgentRunOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
+    if (
+      this.collectingRuntimes.has(agentId) ||
+      this.retiringRuntimes.has(agentId) ||
+      (!this.agents.has(agentId) && this.registry)
+    )
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(existingAgent.session))
@@ -4891,6 +5014,7 @@ export class AgentManager {
 
       this.assertAcceptingAgentRegistrations();
       this.runtimeCleanupIdentities.set(session, Object.freeze({ openedAt: Date.now() }));
+      this.successfulRuntimeRetirements.delete(resolvedAgentId);
       this.agents.set(resolvedAgentId, managed);
       registered = true;
       // The agent now runs this launch, so its plugin open describes the running session.
