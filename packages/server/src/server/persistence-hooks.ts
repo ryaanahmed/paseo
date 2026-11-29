@@ -67,6 +67,10 @@ export function buildConfigOverrides(record: StoredAgentRecord): Partial<AgentSe
   return stripInternalPaseoMcpServer({
     provider: record.provider,
     cwd: record.cwd,
+    role: record.config?.role,
+    profileId: record.config?.profileId,
+    contextPolicy: record.config?.contextPolicy,
+    contextStatus: record.config?.contextStatus,
     // lastModeId is the last live mode — it also covers provider-side switches
     // (ACP current_mode_update, in-session commands) that never reach
     // record.config.modeId.
@@ -91,6 +95,10 @@ export function buildSessionConfig(
   return stripInternalPaseoMcpServer({
     provider: record.provider,
     cwd: record.cwd,
+    role: overrides.role,
+    profileId: overrides.profileId,
+    contextPolicy: overrides.contextPolicy,
+    contextStatus: overrides.contextStatus,
     modeId: overrides.modeId,
     model: overrides.model,
     thinkingOptionId: overrides.thinkingOptionId,

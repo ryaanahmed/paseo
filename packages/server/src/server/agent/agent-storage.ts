@@ -1,3 +1,8 @@
+import { AgentRoleSchema } from "@getpaseo/protocol/agent-profile";
+import {
+  ContextPolicySchema,
+  ContextPolicyStatusSchema,
+} from "@getpaseo/protocol/agent-context-policy";
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -20,6 +25,10 @@ import { foldFeatureValues } from "./option-controls.js";
 
 const SERIALIZABLE_CONFIG_SCHEMA = z
   .object({
+    role: AgentRoleSchema.optional(),
+    contextPolicy: ContextPolicySchema.optional(),
+    contextStatus: ContextPolicyStatusSchema.optional(),
+    profileId: z.string().optional(),
     modeId: z.string().nullable().optional(),
     model: z.string().nullable().optional(),
     thinkingOptionId: z.string().nullable().optional(),
@@ -95,6 +104,10 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
 
 export type SerializableAgentConfig = Pick<
   AgentSessionConfig,
+  | "role"
+  | "contextPolicy"
+  | "contextStatus"
+  | "profileId"
   | "modeId"
   | "model"
   | "thinkingOptionId"

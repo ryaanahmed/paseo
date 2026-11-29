@@ -25,7 +25,8 @@ import {
   PluginListingDetailSchema,
   PluginListingIndexSchema,
 } from "./plugin-registry.js";
-import { AgentProfileSchema, AgentSkillSelectionSchema } from "./agent-profile.js";
+import { ContextPolicySchema, ContextPolicyStatusSchema } from "./agent-context-policy.js";
+import { AgentProfileSchema, AgentRoleSchema, AgentSkillSelectionSchema } from "./agent-profile.js";
 export {
   AgentProfileSchema,
   AgentSkillSelectionSchema,
@@ -944,6 +945,10 @@ export const AgentBackgroundWorkSummarySchema = z.object({
 export type AgentBackgroundWorkSummary = z.infer<typeof AgentBackgroundWorkSummarySchema>;
 
 export const AgentSnapshotPayloadSchema = z.object({
+  role: AgentRoleSchema.optional(),
+  profileId: z.string().optional(),
+  contextPolicy: ContextPolicySchema.optional(),
+  contextStatus: ContextPolicyStatusSchema.optional(),
   id: z.string(),
   provider: AgentProviderSchema,
   cwd: z.string(),

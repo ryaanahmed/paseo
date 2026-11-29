@@ -1,3 +1,5 @@
+import type { AgentRole } from "@getpaseo/protocol/agent-profile";
+import type { ContextPolicy, ContextPolicyStatus } from "@getpaseo/protocol/agent-context-policy";
 import type {
   AgentMetric,
   AgentOptionControl,
@@ -643,6 +645,11 @@ export interface ImportedProviderSession {
 }
 
 export interface AgentSessionConfig {
+  /** Creation-time responsibility snapshot; does not grant workspace authority. */
+  role?: AgentRole;
+  contextPolicy?: ContextPolicy;
+  contextStatus?: ContextPolicyStatus;
+  profileId?: string;
   provider: AgentProvider;
   cwd: string;
   /**

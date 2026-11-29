@@ -37,6 +37,10 @@ function buildManagedAgentConfig(
   const config: AgentSessionConfig = {
     provider,
     cwd,
+    role: configOverrides.role,
+    profileId: configOverrides.profileId,
+    contextPolicy: configOverrides.contextPolicy,
+    contextStatus: configOverrides.contextStatus,
     title: configOverrides.title,
     modeId: configOverrides.modeId ?? "plan",
     model: configOverrides.model ?? "gpt-5.1",
@@ -350,6 +354,35 @@ describe("AgentStorage", () => {
     const [persisted] = await reloaded.listAll();
     expect(persisted.cwd).toBe("/tmp/project");
     expect(persisted.config?.providerOptions).toEqual({ allowedTools: ["Read"] });
+  });
+
+  test("saved launch metadata survives storage reload and session reconstruction", async () => {
+    const launchMetadata = {
+      role: "karigar" as const,
+      profileId: "tooling",
+      contextPolicy: {
+        providerWindowTokens: 100000,
+        clientWindowTokens: 90000,
+        outputReserveTokens: 10000,
+        thresholdTokens: 80000,
+      },
+      contextStatus: {
+        scopeId: "scope-1",
+        effectiveInputTokens: 80000,
+        inputCapacityTokens: 80000,
+        limitingReason: "client",
+        baseThresholdTokens: 80000,
+        observedAt: "2026-11-29T00:00:00Z",
+      },
+    };
+    await storage.applySnapshot(
+      createManagedAgent({ id: "agent-profile", config: launchMetadata }),
+    );
+
+    const reloaded = new AgentStorage(storagePath, createTestLogger());
+    const persisted = await reloaded.get("agent-profile");
+    expect(persisted?.config).toMatchObject(launchMetadata);
+    expect(buildSessionConfig(persisted!)).toMatchObject(launchMetadata);
   });
 
   test("applySnapshot stores and reloads composer values as providerOptions", async () => {
