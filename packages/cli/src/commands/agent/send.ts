@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
+import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import { type Command, Option } from "commander";
 import type { AgentActiveTurnBehavior } from "@getpaseo/protocol/messages";
 import { collectMultiple } from "../../utils/command-options.js";
@@ -15,9 +18,10 @@ import { extname, resolve } from "node:path";
 /** Result type for agent send command */
 export interface AgentSendResult {
   agentId: string;
-  status: "queued" | "sent" | "completed" | "timeout" | "permission" | "error";
-  /** What the host applied to an agent's message with a running turn. */
-  activeTurnBehavior?: AgentActiveTurnBehavior;
+  status: "queued" | "sent" | "completed" | "timeout" | "permission" | "error" | "unknown";
+  messageId?: string;
+  executionId?: string;
+  deliveryHint?: string;
   message: string;
 }
 
@@ -27,13 +31,20 @@ export const agentSendSchema: OutputSchema<AgentSendResult> = {
   columns: [
     { header: "AGENT ID", field: "agentId", width: 12 },
     { header: "STATUS", field: "status", width: 12 },
+    { header: "MESSAGE ID", field: "messageId" },
     { header: "MESSAGE", field: "message", width: 40 },
+    { header: "DELIVERY", field: "deliveryHint" },
   ],
 };
 
 export interface AgentSendOptions extends CommandOptions {
   behavior?: AgentActiveTurnBehavior;
   wait?: boolean;
+  interrupt?: boolean;
+  steer?: boolean;
+  queue?: boolean;
+  messageId?: string;
+  asUser?: boolean;
   image?: string[];
   prompt?: string;
   promptFile?: string;
@@ -51,9 +62,19 @@ export function addSendOptions(cmd: Command): Command {
       new Option(
         "--behavior <behavior>",
         "Leave out unless the message cannot wait. From an agent (PASEO_AGENT_ID set): queue (default) waits for the running turn to end, steer joins it, interrupt replaces it. From a person: interrupt (default) or steer",
-      ).choices(["queue", "steer", "interrupt"]),
+      )
+        .choices(["queue", "steer", "interrupt"])
+        .conflicts(["interrupt", "steer", "queue"]),
     )
-    .option("--no-wait", "Return immediately without waiting for completion");
+    .option("--interrupt", "Interrupt the active turn")
+    .addOption(new Option("--steer", "Steer the active turn").conflicts(["interrupt", "queue"]))
+    .addOption(
+      new Option("--queue", "Wait for the current turn to end").conflicts(["interrupt", "steer"]),
+    )
+    .option("--message-id <id>", "Stable message ID for receipt reconciliation")
+    .option("--as-user", "Send a human message without agent provenance")
+    .option("--wait", "Wait for the accepted message to finish")
+    .option("--no-wait", "Return after acceptance (agent default)");
 }
 
 /**
@@ -155,7 +176,11 @@ type SendWaitState = Awaited<
   ReturnType<Awaited<ReturnType<typeof connectToDaemon>>["waitForFinish"]>
 >;
 
-function buildSendResult(agentIdArg: string, state: SendWaitState): AgentSendResult {
+function buildSendResult(
+  agentIdArg: string,
+  state: SendWaitState,
+  behavior: AgentActiveTurnBehavior,
+): AgentSendResult {
   const agentId = state.final?.id ?? agentIdArg;
   if (state.status === "timeout") {
     return { agentId, status: "timeout", message: "Timed out waiting for agent to finish" };
@@ -170,94 +195,252 @@ function buildSendResult(agentIdArg: string, state: SendWaitState): AgentSendRes
       message: state.error ?? "Agent finished with error",
     };
   }
+  if (behavior === "steer") {
+    return {
+      agentId,
+      status: "sent",
+      message:
+        "Message accepted; recipient is idle. Completion of this steered message was not independently verified.",
+    };
+  }
   return { agentId, status: "completed", message: "Agent completed processing the message" };
 }
 
-export function buildNoWaitResult(agentId: string, receipt: AgentMessageReceipt): AgentSendResult {
+// A queued send can outlive the current turn; only its submission receipt establishes completion.
+async function waitForQueuedMessage(input: {
+  getExecution: (agentId: string, messageId: string) => Promise<AgentExecution | null>;
+  agentId: string;
+  messageId: string;
+}): Promise<AgentSendResult> {
+  const deadline = Date.now() + 600_000;
+  while (Date.now() < deadline) {
+    const execution = await input.getExecution(input.agentId, input.messageId);
+    if (execution) {
+      const result = queuedExecutionResult(execution, input.messageId);
+      if (result) return result;
+    }
+    await new Promise((finishDelay) => setTimeout(finishDelay, 1000));
+  }
   return {
-    agentId,
-    status: receipt.deliveryStatus ?? "sent",
-    ...(receipt.activeTurnBehavior ? { activeTurnBehavior: receipt.activeTurnBehavior } : {}),
-    message: sendReceiptMessage(receipt),
+    agentId: input.agentId,
+    messageId: input.messageId,
+    status: "timeout",
+    message: "Timed out waiting for this message; it may still be queued or running",
   };
 }
 
-function sendReceiptMessage(receipt: AgentMessageReceipt): string {
-  if (receipt.deliveryStatus !== "queued") return "Message sent, not waiting for completion";
-  // COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove after 2027-05-22 once daemon
-  // floor >= v0.17.2. Older hosts return no guidance.
-  return receipt.guidance ?? "Message queued for delivery after the current turn ends";
+function queuedExecutionResult(
+  execution: AgentExecution,
+  messageId: string,
+): AgentSendResult | null {
+  if (execution.status === "starting" || execution.status === "running") return null;
+  const completed = execution.status === "completed";
+  return {
+    agentId: execution.agentId,
+    messageId,
+    executionId: execution.executionId,
+    status: completed ? "completed" : "error",
+    message: completed
+      ? "Agent completed processing this message"
+      : `Message execution ${execution.status}${execution.errorCode ? `: ${execution.errorCode}` : ""}`,
+  };
+}
+
+interface AcceptedSendInput {
+  agentId: string;
+  messageId: string;
+  queued?: boolean;
+}
+
+function buildAcceptedSendResult(input: AcceptedSendInput): AgentSendResult {
+  return {
+    agentId: input.agentId,
+    messageId: input.messageId,
+    ...(input.queued
+      ? {
+          deliveryHint:
+            "If the recipient is busy, this message waits until its turn ends. Use --steer to deliver at once.",
+        }
+      : {}),
+    status: input.queued ? "queued" : "sent",
+    message: input.queued
+      ? "Message queued; not waiting for execution"
+      : "Message accepted; not waiting for completion",
+  };
+}
+
+type ConnectedClient = Awaited<ReturnType<typeof connectToDaemon>>;
+
+function resolveDeliveryBehavior(options: AgentSendOptions): AgentActiveTurnBehavior {
+  if (options.behavior) return options.behavior;
+  if (options.queue) return "queue";
+  if (options.interrupt) return "interrupt";
+  if (options.steer) return "steer";
+  return options.asUser ? "interrupt" : "queue";
+}
+
+function getAgentSender(options: AgentSendOptions): string | undefined {
+  if (options.messageId !== undefined && !options.messageId.trim()) {
+    throw {
+      code: "INVALID_MESSAGE_ID",
+      message: "--message-id must be nonempty",
+    } satisfies CommandError;
+  }
+  if (options.asUser) {
+    if (resolveDeliveryBehavior(options) === "queue") {
+      throw {
+        code: "QUEUE_REQUIRES_AGENT",
+        message: "--queue requires an agent sender",
+      } satisfies CommandError;
+    }
+    return undefined;
+  }
+  const sender = process.env.PASEO_AGENT_ID?.trim();
+  if (!sender) {
+    throw {
+      code: "PEER_SENDER_REQUIRED",
+      message: "PASEO_AGENT_ID must identify a local sender. Use --as-user for a human message.",
+    } satisfies CommandError;
+  }
+  if (options.daemonTarget.kind !== "instance") {
+    throw {
+      code: "PEER_ORIGIN_REQUIRED",
+      message: "Agent sends require a local origin daemon. Select its --home.",
+    } satisfies CommandError;
+  }
+  return sender;
+}
+
+async function resolveSendRecipient(
+  client: ConnectedClient,
+  id: string,
+  sender?: string,
+): Promise<string> {
+  if (sender && (await client.fetchAgent({ agentId: sender }))?.agent.id !== sender) {
+    throw {
+      code: "SEND_REJECTED",
+      message: `Local sender agent not found: ${sender}`,
+    } satisfies CommandError;
+  }
+  const recipient = await client.fetchAgent({ agentId: id });
+  if (!recipient) {
+    throw { code: "SEND_REJECTED", message: `Agent not found: ${id}` } satisfies CommandError;
+  }
+  return recipient.agent.id;
+}
+
+function unknownReceipt(
+  agentId: string,
+  messageId: string,
+  error: unknown,
+  accepted: boolean,
+): AgentSendResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    agentId,
+    messageId,
+    status: "unknown",
+    message: accepted
+      ? `Message accepted; completion could not be observed: ${message}`
+      : `Submission acknowledgement was lost; acceptance is unknown: ${message}. Query this message ID before taking further action.`,
+  };
+}
+
+function isUnknownAdmission(error: unknown): boolean {
+  return (
+    (error instanceof DaemonConnectionError && error.outcome === "unknown") ||
+    (error instanceof Error && error.message === "agent_request_outcome_unknown")
+  );
+}
+
+async function submitLocalMessage(input: {
+  client: ConnectedClient;
+  agentId: string;
+  prompt: string;
+  images: Awaited<ReturnType<typeof readImageFiles>> | undefined;
+  messageId: string;
+  sourceAgentId: string | undefined;
+  behavior: AgentActiveTurnBehavior;
+  wait: boolean;
+}): Promise<AgentSendResult> {
+  const { client, agentId, messageId, behavior, sourceAgentId } = input;
+  let receipt: AgentMessageReceipt;
+  try {
+    receipt = await client.sendAgentMessage(agentId, input.prompt, {
+      images: input.images,
+      messageId,
+      sourceAgentId,
+      activeTurnBehavior: behavior,
+    });
+  } catch (error) {
+    if (isUnknownAdmission(error)) return unknownReceipt(agentId, messageId, error, false);
+    throw {
+      code: "SEND_REJECTED",
+      message: error instanceof Error ? error.message : String(error),
+      details: { agentId, messageId },
+    } satisfies CommandError;
+  }
+  if (!input.wait) {
+    return buildAcceptedSendResult({
+      agentId,
+      messageId,
+      queued: receipt.deliveryStatus === "queued" && behavior === "queue",
+    });
+  }
+  try {
+    if (sourceAgentId) {
+      return await waitForQueuedMessage({
+        agentId,
+        messageId,
+        getExecution: (id, clientMessageId) =>
+          client.getAgentExecution(id, { kind: "submission", clientMessageId }),
+      });
+    }
+    return {
+      ...buildSendResult(agentId, await client.waitForFinish(agentId, 600000), behavior),
+      messageId,
+    };
+  } catch (error) {
+    return unknownReceipt(agentId, messageId, error, true);
+  }
 }
 
 export async function runSendCommand(
   agentIdArg: string,
   prompt: string | undefined,
   options: AgentSendOptions,
-  _command: Command,
+  command: Command,
 ): Promise<SingleResult<AgentSendResult>> {
-  // Validate arguments
-  if (!agentIdArg || agentIdArg.trim().length === 0) {
-    const error: CommandError = {
-      code: "MISSING_AGENT_ID",
-      message: "Agent ID is required",
-      details: "Usage: paseo agent send [options] <id> [prompt]",
-    };
-    throw error;
+  if (!agentIdArg.trim()) {
+    throw { code: "MISSING_AGENT_ID", message: "Agent ID is required" } satisfies CommandError;
   }
-
+  const sourceAgentId = getAgentSender(options);
   const promptInput = await resolvePromptInput({
     promptArgument: prompt,
     promptOption: options.prompt,
     promptFile: options.promptFile,
   });
-
+  const images = options.image?.length ? await readImageFiles(options.image) : undefined;
   const client = await connectToDaemon({ target: options.daemonTarget });
-
   try {
-    // Read image files if provided
-    const images =
-      options.image && options.image.length > 0 ? await readImageFiles(options.image) : undefined;
-
-    const sourceAgentId = process.env.PASEO_AGENT_ID?.trim() || undefined;
-    // Send the message
-    const receipt = await client.sendAgentMessage(agentIdArg, promptInput, {
+    const agentId = await resolveSendRecipient(client, agentIdArg, sourceAgentId);
+    // Commander also supplies defaults to a negated boolean flag.
+    const wait =
+      command.getOptionValueSource("wait") === "cli"
+        ? options.wait === true
+        : Boolean(options.asUser);
+    const data = await submitLocalMessage({
+      client,
+      agentId,
+      prompt: promptInput,
       images,
+      messageId: options.messageId ?? randomUUID(),
       sourceAgentId,
-      activeTurnBehavior: options.behavior,
+      behavior: resolveDeliveryBehavior(options),
+      wait,
     });
-
-    // If --no-wait, return immediately
-    if (options.wait === false) {
-      await client.close();
-
-      return {
-        type: "single",
-        data: buildNoWaitResult(agentIdArg, receipt),
-        schema: agentSendSchema,
-      };
-    }
-
-    const state = await client.waitForFinish(agentIdArg, 600000); // 10 minute timeout
-    await client.close();
-
-    return {
-      type: "single",
-      data: buildSendResult(agentIdArg, state),
-      schema: agentSendSchema,
-    };
-  } catch (err) {
-    await client.close().catch(() => {});
-
-    // Re-throw CommandError as-is
-    if (err && typeof err === "object" && "code" in err) {
-      throw err;
-    }
-
-    const message = err instanceof Error ? err.message : String(err);
-    const error: CommandError = {
-      code: "SEND_FAILED",
-      message: `Failed to send message: ${message}`,
-    };
-    throw error;
+    return { type: "single", data, schema: agentSendSchema };
+  } finally {
+    await client.close().catch(() => undefined);
   }
 }
