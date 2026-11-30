@@ -2588,6 +2588,73 @@ test("runtime retirement closes only the current settled session and retains its
   }
 });
 
+test("runtime retirement accepts a session named only after its turn started", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "agent-retirement-late-session-"));
+  const registry = new AgentStorage(join(directory, "agents"), logger);
+  const executionStore = new AgentExecutionStore(join(directory, "executions"));
+
+  // Like Claude, the session has no native ID at creation or when startTurn returns.
+  class LateNamedSession extends TestAgentSession {
+    private named = false;
+
+    override async startTurn(): Promise<{ turnId: string }> {
+      const turnId = `turn-${this.id}-late`;
+      setTimeout(() => {
+        this.named = true;
+        this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+        this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+      }, 0);
+      return { turnId };
+    }
+
+    override describePersistence() {
+      return this.named ? super.describePersistence() : null;
+    }
+  }
+  const client = new (class extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig) {
+      return new LateNamedSession(config);
+    }
+  })();
+  const manager = new AgentManager({
+    executionStore,
+    registry,
+    clients: { codex: client },
+    logger,
+  });
+  const agent = await manager.createAgent({ provider: "codex", cwd: directory }, undefined, {
+    workspaceId: undefined,
+  });
+  try {
+    await drainAsyncGenerator(manager.streamAgent(agent.id, "task", { clientMessageId: "task" }));
+    const execution = await manager.getExecution(agent.id, {
+      kind: "submission",
+      clientMessageId: "task",
+    });
+    const sessionId = manager.getAgent(agent.id)?.session?.describePersistence()?.sessionId;
+    expect(sessionId).toBeTruthy();
+    expect(execution).toMatchObject({ status: "completed", providerSessionId: sessionId });
+
+    await expect(
+      manager.retireAgentRuntime(
+        agent.id,
+        {
+          executionId: execution!.executionId,
+          turnId: execution!.turnId!,
+          clientMessageId: "task",
+          parentAgentId: null,
+          cwd: directory,
+        },
+        () => false,
+      ),
+    ).resolves.toMatchObject({ physicalCloseProven: true, alreadyClosed: false });
+  } finally {
+    await manager.closeAgent(agent.id).catch(() => undefined);
+    await manager.flush();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 async function settledWorkerFixture() {
   const directory = mkdtempSync(join(tmpdir(), "agent-settled-archive-"));
   const registry = new AgentStorage(join(directory, "agents"), logger);

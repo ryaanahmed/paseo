@@ -6025,13 +6025,28 @@ export class AgentManager {
       execution.turnId !== turnId
     )
       return;
+
+    // A provider that names its native session only once the turn is under way (Claude) is
+    // stamped at settlement, so runtime retirement can prove which session ran the turn.
+    // A session already recorded at creation or start is never replaced.
+    const stored = await this.executionStore.get(agent.id, {
+      kind: "execution",
+      executionId: execution.executionId,
+    });
+    const settledSessionId = stored?.providerSessionId
+      ? undefined
+      : agent.session.describePersistence()?.sessionId;
+    const sessionStamp = settledSessionId ? { providerSessionId: settledSessionId } : {};
+
     if (event.type === "turn_completed") {
       await this.executionStore.update(agent.id, execution.executionId, {
         status: "completed",
+        ...sessionStamp,
       });
     } else if (event.type === "turn_canceled") {
       await this.executionStore.update(agent.id, execution.executionId, {
         status: "canceled",
+        ...sessionStamp,
       });
     } else if (event.type === "turn_failed") {
       const errorCode =
@@ -6039,6 +6054,7 @@ export class AgentManager {
       await this.executionStore.update(agent.id, execution.executionId, {
         status: "failed",
         errorCode,
+        ...sessionStamp,
       });
     }
     this.forgetExecution(agent.id, execution.executionId);
