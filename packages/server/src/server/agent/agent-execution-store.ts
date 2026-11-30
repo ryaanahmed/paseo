@@ -11,6 +11,8 @@ import { writeJsonFileAtomic } from "../atomic-file.js";
 type ExecutionUpdate = Pick<AgentExecution, "status"> &
   Partial<Pick<AgentExecution, "providerSessionId" | "turnId" | "errorCode">>;
 
+const STARTUP_READ_BATCH_SIZE = 32;
+
 /** Execution evidence only. Keyed admission and project acceptance have separate owners. */
 export class AgentExecutionStore {
   private readonly records = new Map<string, AgentExecution>();
@@ -98,27 +100,37 @@ export class AgentExecutionStore {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
       throw error;
     }
-    for (const name of names) {
-      if (!name.endsWith(".json")) continue;
-      let record = AgentExecutionSchema.parse(
-        JSON.parse(await readFile(path.join(this.directory, name), "utf8")),
+    // Overlap reads from large stores without queuing the entire directory at once.
+    const recordNames = names.filter((name) => name.endsWith(".json"));
+    for (let start = 0; start < recordNames.length; start += STARTUP_READ_BATCH_SIZE) {
+      const batch = recordNames.slice(start, start + STARTUP_READ_BATCH_SIZE);
+      const reads = await Promise.allSettled(
+        batch.map((name) => readFile(path.join(this.directory, name), "utf8")),
       );
-      if (name !== `${key(record.agentId, record.executionId)}.json`) {
-        throw new Error("agent_execution_record_identity_mismatch");
+      for (const [index, name] of batch.entries()) {
+        const read = reads[index];
+        if (read.status === "rejected") throw read.reason;
+        await this.loadRecord(name, read.value);
       }
-      // A previous daemon's running snapshot cannot prove how provider execution ended.
-      if (record.status === "starting" || record.status === "running") {
-        const updatedAt = new Date().toISOString();
-        record = {
-          ...record,
-          status: "unknown",
-          errorCode: "daemon_restarted",
-          updatedAt,
-        };
-        await this.write(record);
-      }
-      this.index(record);
     }
+  }
+
+  private async loadRecord(name: string, contents: string): Promise<void> {
+    let record = AgentExecutionSchema.parse(JSON.parse(contents));
+    if (name !== `${key(record.agentId, record.executionId)}.json`) {
+      throw new Error("agent_execution_record_identity_mismatch");
+    }
+    // A previous daemon's running snapshot cannot prove how provider execution ended.
+    if (record.status === "starting" || record.status === "running") {
+      record = {
+        ...record,
+        status: "unknown",
+        errorCode: "daemon_restarted",
+        updatedAt: new Date().toISOString(),
+      };
+      await this.write(record);
+    }
+    this.index(record);
   }
 
   private index(record: AgentExecution): void {
