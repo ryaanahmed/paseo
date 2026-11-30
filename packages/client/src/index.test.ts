@@ -2533,3 +2533,80 @@ test("runtime retirement checks host capability before sending and preserves exa
   await expect(retiring).resolves.toEqual(result);
   await client.close();
 });
+
+test("agent create sends daemon profile and explicit policy without resolving them locally", async () => {
+  const { client, ws } = await connectClient({ agentContextPolicy: true, agentRoles: true });
+  const contextPolicy = {
+    providerWindowTokens: 1000000,
+    clientWindowTokens: 1000000,
+    outputReserveTokens: 64000,
+    thresholdTokens: 512000,
+  };
+  const createPromise = client.agents.create({
+    config: { profileId: "worker", contextPolicy },
+    cwd: "/repo/sdk",
+    prompt: "ship it",
+  });
+  const request = parseSentSessionMessage(ws.sent.at(-1));
+  expect(request).toMatchObject({
+    type: "create_agent_request",
+    config: { profileId: "worker", contextPolicy, cwd: "/repo/sdk" },
+  });
+  expect(request.config).not.toHaveProperty("provider");
+  ws.message(
+    sessionMessage({
+      type: "status",
+      payload: {
+        status: "agent_created",
+        requestId: request.requestId,
+        agentId: "agent_sdk",
+        agent: createAgent(),
+      },
+    }),
+  );
+  await createPromise;
+  await client.close();
+});
+
+test.each([
+  { features: {}, config: { profileId: "worker" } },
+  { features: { agentContextPolicy: true }, config: { profileId: "worker" } },
+  {
+    features: { agentContextPolicy: true },
+    config: { role: "shagird" as const, provider: "codex/test" },
+  },
+])(
+  "agent create refuses profile, policy or role requests the host cannot keep: %j",
+  async ({ features, config }) => {
+    const { client, ws } = await connectClient(features);
+    const sentCount = ws.sent.length;
+    await expect(client.agents.create({ config, cwd: "/repo/sdk" })).rejects.toThrow(
+      "Update the host",
+    );
+    expect(ws.sent).toHaveLength(sentCount);
+    await client.close();
+  },
+);
+
+test("agent create forwards explicit role metadata on a capable daemon", async () => {
+  const { client, ws } = await connectClient({ agentRoles: true });
+  const createPromise = client.agents.create({
+    config: { provider: "codex/test", role: "mushir" },
+    cwd: "/repo/sdk",
+  });
+  const request = parseSentSessionMessage(ws.sent.at(-1));
+  expect(request.config).toMatchObject({ role: "mushir", provider: "codex" });
+  ws.message(
+    sessionMessage({
+      type: "status",
+      payload: {
+        status: "agent_created",
+        requestId: request.requestId,
+        agentId: "agent_sdk",
+        agent: createAgent(),
+      },
+    }),
+  );
+  await createPromise;
+  await client.close();
+});

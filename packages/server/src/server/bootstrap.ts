@@ -1,3 +1,4 @@
+import { GobstopperContextManager } from "./agent/gobstopper-context.js";
 import { AgentExecutionStore } from "./agent/agent-execution-store.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
@@ -1035,6 +1036,9 @@ export async function createPaseoDaemon(
   );
   await executionStore.initialize();
   const agentManager = new AgentManager({
+    contextManager: new GobstopperContextManager({
+      stateDirectory: path.join(config.paseoHome, "runtime", "context-scopes"),
+    }),
     executionStore,
     pluginLifecycle: pluginRuntime,
     pluginSessions: pluginRuntime,
@@ -1310,6 +1314,7 @@ export async function createPaseoDaemon(
   };
 
   const createAgentCommandDependencies: CreateAgentCommandDependencies = {
+    getAgentProfiles: () => daemonConfigStore.get().agentProfiles ?? [],
     agentManager,
     agentStorage,
     logger,

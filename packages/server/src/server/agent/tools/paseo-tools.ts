@@ -11,6 +11,8 @@ import {
   type ToolHosts,
 } from "../host-operations/index.js";
 import { AgentDirectory } from "../directory.js";
+import { ContextPolicySchema } from "@getpaseo/protocol/agent-context-policy";
+import { AgentRoleSchema } from "@getpaseo/protocol/agent-profile";
 import { stat } from "node:fs/promises";
 import { z } from "zod";
 import { ensureValidJson } from "../../json-utils.js";
@@ -902,6 +904,35 @@ function createToolCatalog(
     };
   };
 
+  /**
+   * The daemon resolves a named profile at creation. A profile's options replace the caller's;
+   * without one, a child on the caller's provider inherits them.
+   */
+  const resolveCreateLaunchConfig = (parsedArgs: {
+    provider?: string;
+    profileId?: string;
+    role?: AgentSessionConfig["role"];
+    contextPolicy?: AgentSessionConfig["contextPolicy"];
+    settings?: { systemPrompt?: string };
+  }): Partial<AgentSessionConfig> | undefined => {
+    const launch: Partial<AgentSessionConfig> = {};
+    if (parsedArgs.profileId) launch.profileId = parsedArgs.profileId;
+    if (parsedArgs.role) launch.role = parsedArgs.role;
+    if (parsedArgs.contextPolicy) launch.contextPolicy = parsedArgs.contextPolicy;
+    if (parsedArgs.profileId) {
+      const systemPrompt = parsedArgs.settings?.systemPrompt?.trim();
+      return { ...launch, ...(systemPrompt ? { systemPrompt } : {}) };
+    }
+    if (!parsedArgs.provider) throw new PaseoToolInputError("provider or profileId is required");
+    const selectedProvider = resolveRequiredProviderModel(parsedArgs.provider).provider;
+    const createConfig = resolveCreateAgentConfig(
+      selectedProvider,
+      parsedArgs.settings?.systemPrompt,
+    );
+    if (!createConfig && Object.keys(launch).length === 0) return undefined;
+    return { ...createConfig, ...launch };
+  };
+
   const resolveInheritedProviderConfig = (
     selectedProvider: string,
   ): Pick<AgentSessionConfig, "providerOptions"> | undefined => {
@@ -1227,8 +1258,15 @@ function createToolCatalog(
       .min(1, "Title is required")
       .max(60, "Title must be 60 characters or fewer")
       .describe("Short descriptive title (<= 60 chars) summarizing the agent's focus."),
-    provider: ProviderModelInputSchema.describe(
-      "Required provider/model pair, for example codex/gpt-5.4.",
+    provider: ProviderModelInputSchema.optional().describe(
+      "Provider/model pair, for example codex/gpt-5.4. Optional when profileId supplies it.",
+    ),
+    profileId: z.string().min(1).optional().describe("Daemon agent profile ID from list_profiles."),
+    role: AgentRoleSchema.optional().describe(
+      "Creation-time responsibility metadata; does not grant workspace authority.",
+    ),
+    contextPolicy: ContextPolicySchema.optional().describe(
+      "Required per-agent context limits; defaults to the selected profile's policy.",
     ),
     labels: z.record(z.string(), z.string()).optional().describe("Labels to set on the agent"),
     settings: CreateAgentSettingsInputSchema.optional().describe(
@@ -1310,7 +1348,11 @@ function createToolCatalog(
   };
   const createAgentInputSchema = z
     .object(scope === "agent" ? agentToAgentInputSchema : canonicalTopLevelInputSchema)
-    .passthrough();
+    .passthrough()
+    .refine((input) => Boolean(input.provider || input.profileId), {
+      message: "provider or profileId is required",
+      path: ["provider"],
+    });
   const agentToAgentCreateAgentArgsSchema = z.object(agentToAgentInputSchema).strict();
   const legacyAgentToAgentCreateAgentArgsSchema = z.object(legacyAgentToAgentInputSchema).strict();
   const canonicalTopLevelCreateAgentArgsSchema = z.object(canonicalTopLevelInputSchema).strict();
@@ -1670,15 +1712,12 @@ function createToolCatalog(
       } else {
         notifyOnFinish = resolvedArgs.parsedArgs.notifyOnFinish ?? false;
       }
-      const selectedProvider = resolveRequiredProviderModel(parsedArgs.provider).provider;
-      const createConfig = resolveCreateAgentConfig(
-        selectedProvider,
-        parsedArgs.settings?.systemPrompt,
-      );
+      const createConfig = resolveCreateLaunchConfig(parsedArgs);
       const { snapshot, initialPromptStarted } = await createAgentCommand(
         {
           agentManager,
           agentStorage,
+          getAgentProfiles: () => daemonConfigStore?.get().agentProfiles ?? [],
           finishSubscriptions: options.finishSubscriptions?.(),
           logger: childLogger,
           paseoHome: options.paseoHome,
@@ -3228,9 +3267,9 @@ function createToolCatalog(
       description:
         "List agent profiles: named provider/model/mode bundles a human configured for specific " +
         "kinds of work. Read each profile's `notes` to pick the one that fits the task you're " +
-        "delegating, then copy its `provider`, `model`, `modeId`, `thinkingOptionId`, " +
-        "`systemPrompt` (as `settings.systemPrompt`), and `options` (as `settings.features`) " +
-        "into create_agent (there is no `profile` parameter). " +
+        "delegating, then pass its `id` as create_agent.profileId. The daemon resolves and " +
+        "persists the launch settings, role and context policy; explicit create_agent settings " +
+        "override the profile's. " +
         "Returns an empty list if none are configured.",
       inputSchema: {},
       outputSchema: {

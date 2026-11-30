@@ -1,3 +1,4 @@
+import { GobstopperContextManager, stripGobstopperScope } from "./gobstopper-context.js";
 import type {
   AgentExecution,
   AgentExecutionQuery,
@@ -282,6 +283,19 @@ function formatProviderList(providers: readonly string[]): string {
   return providers.length > 0 ? providers.join(", ") : "none";
 }
 
+// Durable launch metadata cannot be changed by resume overrides.
+function keepDurableLaunchMetadata(
+  config: AgentSessionConfig,
+  record: StoredAgentRecord | null,
+): void {
+  if (!record) return;
+  config.role = record.config?.role;
+  if (record.config?.contextPolicy) {
+    config.contextPolicy = record.config.contextPolicy;
+    config.profileId = record.config.profileId;
+  }
+}
+
 function buildStoredAgentConfig(record: StoredAgentRecord): AgentSessionConfig {
   const config: AgentSessionConfig = {
     provider: record.provider,
@@ -294,6 +308,10 @@ function buildStoredAgentConfig(record: StoredAgentRecord): AgentSessionConfig {
   if (!record.config) {
     return config;
   }
+  if (record.config.role) config.role = record.config.role;
+  if (record.config.contextPolicy) config.contextPolicy = record.config.contextPolicy;
+  if (record.config.contextStatus) config.contextStatus = record.config.contextStatus;
+  if (record.config.profileId) config.profileId = record.config.profileId;
   if (record.config.model != null) config.model = record.config.model;
   if (record.config.thinkingOptionId != null) {
     config.thinkingOptionId = record.config.thinkingOptionId;
@@ -418,6 +436,8 @@ export interface CreateAgentOptions {
 }
 
 export interface AgentManagerOptions {
+  /** Enforces an agent's context policy; without it, a launch that needs one is refused. */
+  contextManager?: GobstopperContextManager;
   executionStore?: AgentExecutionStore;
   pluginLifecycle?: PluginLifecycle;
   /** An internal workspace makes every agent created inside it internal. */
@@ -954,6 +974,7 @@ export interface RetiredInternalAgent {
 }
 
 export class AgentManager {
+  private readonly contextManager: GobstopperContextManager | undefined;
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly retiredInternalAgents = new Map<
     string,
@@ -1028,6 +1049,7 @@ export class AgentManager {
 
   constructor(options: AgentManagerOptions) {
     this.executionStore = options.executionStore;
+    this.contextManager = options.contextManager;
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
     this.timelineStore = options.timelineStore ?? new InMemoryAgentTimelineStore();
@@ -1812,6 +1834,9 @@ export class AgentManager {
           convert: (values) => this.convertLegacyOptions(request.config.provider, values),
         }),
         internal: config.internal,
+        role: config.role,
+        contextPolicy: config.contextPolicy,
+        profileId: config.profileId,
       };
       options = { ...options, env: request.env, metadata: request.metadata ?? options.metadata };
     }
@@ -1829,7 +1854,7 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(
       resolvedAgentId,
       client,
-      storedConfig.cwd,
+      storedConfig,
       paseoToolPolicy,
       options?.env,
       {
@@ -1961,6 +1986,7 @@ export class AgentManager {
     // settled before the config is prepared, because a history load reads an archived
     // agent whose working directory may be gone.
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
+    keepDurableLaunchMetadata(mergedConfig, record);
     const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
     const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
 
@@ -1982,7 +2008,7 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(
       resolvedAgentId,
       client,
-      storedConfig.cwd,
+      storedConfig,
       paseoToolPolicy,
       launchEnv,
       {
@@ -2079,7 +2105,7 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(
       resolvedAgentId,
       client,
-      storedConfig.cwd,
+      storedConfig,
       paseoToolPolicy,
       undefined,
       {
@@ -2200,6 +2226,9 @@ export class AgentManager {
     const refreshConfig = {
       ...existing.config,
       ...overrides,
+      role: existing.config.role,
+      contextPolicy: existing.config.contextPolicy,
+      profileId: existing.config.profileId,
       provider,
     } as AgentSessionConfig;
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
@@ -2212,7 +2241,7 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(
       agentId,
       client,
-      storedConfig.cwd,
+      storedConfig,
       paseoToolPolicy,
       existing.launchEnv,
       {
@@ -2659,6 +2688,16 @@ export class AgentManager {
         }
       }),
     );
+  }
+
+  /** Call only after permanent deletion and confirmed provider shutdown. */
+  releaseContext(agentId: string): Promise<void> {
+    return this.runLifecycleMutation(agentId, async () => {
+      if (this.agents.get(agentId)?.session) {
+        throw new Error("Close the provider session before releasing its context scope");
+      }
+      await this.contextManager?.release(agentId);
+    });
   }
 
   closeAgent(agentId: string): Promise<void> {
@@ -7215,7 +7254,7 @@ export class AgentManager {
   private async buildLaunchContext(
     agentId: string,
     client: AgentClient,
-    cwd: string,
+    config: AgentSessionConfig,
     paseoToolPolicy: ProviderPaseoToolsPolicy | undefined,
     env?: Record<string, string>,
     opening?: {
@@ -7228,6 +7267,9 @@ export class AgentManager {
       metadata?: AgentMetadata;
     },
   ): Promise<AgentLaunchContext> {
+    const cwd = config.cwd;
+    const providerEnv = client.getLaunchEnvironment?.();
+    env = { ...providerEnv, ...env };
     let appendSystemPrompt: string[] | undefined;
     let mcpServers: AgentSessionConfig["mcpServers"];
     let mcpServerOwners: Record<string, string> | undefined;
@@ -7248,7 +7290,7 @@ export class AgentManager {
         mcpServers: {},
       };
       const transformed = await this.pluginSessions.openSession(request);
-      env = transformed.env;
+      env = { ...providerEnv, ...transformed.env };
       wrap = transformed.wrap;
       if (request.purpose === "interactive") {
         appendSystemPrompt = transformed.appendSystemPrompt;
@@ -7258,14 +7300,16 @@ export class AgentManager {
       // launchAgent discards this open when the wrap is refused, so a running session keeps its tools.
       if (wrap) await requireLaunchWrap(client);
     }
+    const scoped = await this.applyContextPolicy(agentId, client, config, env, opening);
     const context: AgentLaunchContext = {
       agentId,
+      codexConfig: scoped.codexConfig,
       wrap,
       ...pluginPromptContext(appendSystemPrompt),
       mcpServers,
       mcpServerOwners,
       env: {
-        ...env,
+        ...scoped.env,
         ...agentIdentityEnv({ agentId, cwd, opening }),
       },
     };
@@ -7285,6 +7329,36 @@ export class AgentManager {
       if (useNativeTools) context.paseoTools = catalog;
     }
     return context;
+  }
+
+  /**
+   * Account hooks run first. Required context policy is enforced after them, outside their
+   * best-effort failure handling; every other launch drops an inherited scope.
+   */
+  private async applyContextPolicy(
+    agentId: string,
+    client: AgentClient,
+    config: AgentSessionConfig,
+    env: Record<string, string> | undefined,
+    opening:
+      | { reason: PluginSessionOpenRequest["reason"]; purpose: PluginSessionOpenRequest["purpose"] }
+      | undefined,
+  ): Promise<{ env: Record<string, string>; codexConfig?: AgentLaunchContext["codexConfig"] }> {
+    if (!config.contextPolicy || opening?.purpose === "history") {
+      return { env: stripGobstopperScope({ ...env }) };
+    }
+    if (!this.contextManager) {
+      throw new Error("Context policy requires the Gobstopper adapter on this daemon");
+    }
+    const scoped = await this.contextManager.prepare({
+      agentId,
+      provider: client.provider,
+      policy: config.contextPolicy,
+      env: { ...env },
+      requireExisting: opening?.reason === "resume" || opening?.reason === "refresh",
+    });
+    config.contextStatus = scoped.snapshot;
+    return { env: scoped.env, codexConfig: scoped.codexConfig };
   }
 
   private resolveProviderLaunchConfig(

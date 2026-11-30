@@ -567,7 +567,10 @@ const ToolPolicySchema = z
   .strict();
 
 const AgentSessionConfigSchema = z.object({
-  provider: AgentProviderSchema,
+  role: AgentRoleSchema.optional(),
+  contextPolicy: ContextPolicySchema.optional(),
+  profileId: z.string().optional(),
+  provider: AgentProviderSchema.optional(),
   cwd: z.string(),
   modeId: z.string().optional(),
   model: z.string().optional(),
@@ -4348,6 +4351,8 @@ export const ServerInfoStatusPayloadSchema = z
         timelineFreshnessCheck: z.boolean().optional(),
         explicitEventSubscriptions: z.boolean().optional(),
         ownedSubscriptions: z.boolean().optional(),
+        agentRoles: z.boolean().optional(),
+        agentContextPolicy: z.boolean().optional(),
         agentExecutionOutcomes: z.boolean().optional(),
         agentExecutionLatest: z.boolean().optional(),
         agentRuntimeRetirement: z.boolean().optional(),

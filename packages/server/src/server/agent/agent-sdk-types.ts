@@ -678,7 +678,14 @@ export interface AgentSessionConfig {
   internal?: boolean;
 }
 
+export interface CodexCustomProviderConfig {
+  model_provider: string;
+  model_providers: Record<string, Record<string, unknown>>;
+}
+
 export interface AgentLaunchContext {
+  /** Runtime-only scope routing; contains environment variable names, never capabilities. */
+  codexConfig?: CodexCustomProviderConfig;
   /** Launch-only instructions contributed by plugins. */
   appendSystemPrompt?: string[];
   /** Launch-only plugin MCP servers and their owners; never persisted. */
@@ -900,6 +907,8 @@ export type AgentClientAvailability =
   | { status: "error"; message: string };
 
 export interface AgentClient {
+  /** Provider runtime environment, so launch policy sees the routes the provider will use. */
+  getLaunchEnvironment?(): Record<string, string> | undefined;
   resolveUsageLaunch?(): Promise<
     import("@getpaseo/plugin/server/provider").ProviderLaunch | undefined
   >;

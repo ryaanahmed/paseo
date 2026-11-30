@@ -10,6 +10,7 @@ import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../../worktree-session.js";
 import { createAgentCommand } from "./create.js";
+import { resolveAgentProfile } from "./profile.js";
 import { ForegroundPromptStart } from "../agent-run-state.js";
 import type { ManagedAgent } from "../agent-manager.js";
 
@@ -472,4 +473,104 @@ test("session create with an internal config skips provider session persistence"
   );
   expect(createAgent.mock.calls[1]?.[0]).not.toHaveProperty("internal");
   expect(createAgent.mock.calls[1]?.[2]).not.toHaveProperty("persistSession");
+});
+
+const contextPolicy = {
+  providerWindowTokens: 1000000,
+  clientWindowTokens: 1000000,
+  outputReserveTokens: 64000,
+  thresholdTokens: 512000,
+};
+
+test("profile creation resolves defaults and snapshots policy without shared references", () => {
+  const profile = {
+    id: "worker",
+    name: "Worker",
+    provider: "claude",
+    model: "sonnet",
+    modeId: "default",
+    thinkingOptionId: "high",
+    role: "shagird" as const,
+    options: { fast: false },
+    contextPolicy: { ...contextPolicy },
+  };
+  const resolved = resolveAgentProfile({ profileId: "worker", model: "opus" }, [profile]);
+  expect(resolved).toMatchObject({
+    provider: "claude",
+    model: "opus",
+    profileId: "worker",
+    modeId: "default",
+    thinkingOptionId: "high",
+    role: "shagird",
+    providerOptions: { fast: false },
+    contextPolicy,
+  });
+  profile.contextPolicy.thresholdTokens = 100000;
+  profile.options.fast = true;
+  expect(resolved.contextPolicy).toEqual(contextPolicy);
+  expect(resolved.providerOptions).toEqual({ fast: false });
+  // Request options win, including legacy featureValues from older clients.
+  expect(
+    resolveAgentProfile(
+      { profileId: "worker", featureValues: { tools: false }, providerOptions: { fast: false } },
+      [profile],
+    ).providerOptions,
+  ).toEqual({ fast: false, tools: false });
+  expect(resolveAgentProfile({ profileId: "worker", role: "karigar" }, [profile]).role).toBe(
+    "karigar",
+  );
+  expect(() => resolveAgentProfile({ profileId: "missing" }, [profile])).toThrow("not found");
+  expect(() => resolveAgentProfile({}, [profile])).toThrow("provider or profileId");
+});
+
+test("MCP creation uses daemon profile before provider settings validation", async () => {
+  const snapshot = { id: "profile-agent", provider: "claude", cwd: "/tmp" } as ManagedAgent;
+  const createAgent = vi.fn(async () => snapshot);
+  const providerStub = createProviderSnapshotManagerStub();
+  providerStub.resolveCreateConfig.mockResolvedValue({
+    modeId: "default",
+    providerOptions: { fast: false },
+  });
+  const dependencies: Parameters<typeof createAgentCommand>[0] = {
+    agentManager: {
+      createAgent,
+      getAgent: vi.fn(() => snapshot),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentManager"],
+    agentStorage: {} as Parameters<typeof createAgentCommand>[0]["agentStorage"],
+    logger,
+    providerSnapshotManager: providerStub.manager,
+    getAgentProfiles: () => [
+      {
+        id: "worker",
+        name: "Worker",
+        provider: "claude",
+        model: "sonnet",
+        modeId: "default",
+        role: "shagird",
+        contextPolicy,
+      },
+    ],
+  };
+  await createAgentCommand(dependencies, {
+    kind: "mcp",
+    title: "Worker",
+    config: { profileId: "worker" },
+    cwd: "/tmp",
+    workspaceId: "workspace",
+    notifyOnFinish: false,
+  });
+  expect(providerStub.resolveCreateConfig).toHaveBeenCalledWith(
+    expect.objectContaining({ provider: "claude", requestedMode: "default" }),
+  );
+  expect(createAgent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      provider: "claude",
+      model: "sonnet",
+      profileId: "worker",
+      role: "shagird",
+      contextPolicy,
+    }),
+    undefined,
+    expect.objectContaining({ workspaceId: "workspace" }),
+  );
 });

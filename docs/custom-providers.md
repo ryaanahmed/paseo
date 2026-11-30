@@ -31,6 +31,46 @@ agent catalog during startup, raise the limit in milliseconds:
 The limit applies independently to every provider refresh and covers availability plus the entire
 catalog probe. `PASEO_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
 
+## Context policy in launch profiles
+
+This fork supports `daemon.agentProfiles[].role` and `daemon.agentProfiles[].contextPolicy`.
+Select a profile with `paseo run --profile <id>`, or pass `profileId` through
+SDK/MCP creation. Explicit launch settings override profile defaults, including
+provider options. The daemon persists the resolved policy and role with the agent;
+editing a profile does not change existing conversations. The original profile
+identity is provenance, not a request to resolve that profile again.
+
+A policy supplies four explicit token counts: `providerWindowTokens`,
+`clientWindowTokens`, `outputReserveTokens`, and `thresholdTokens`. The threshold
+must fit within the smaller window after the output reserve. These values define
+a standing input-compaction policy. They do not limit total task spending or
+notification size. Establish model capacity before enrolling a profile; the daemon
+does not infer it from a model name.
+
+The daemon requires the local Gobstopper CLI and ready loopback proxy for scoped
+Claude/Codex launches. It applies headers after plugin session hooks (account
+routing), keeps capabilities in mode-0600 files under
+`$PASEO_HOME/runtime/context-scopes`, and refuses launch if provisioning,
+persistence, routing or policy validation fails. Provider account homes do not own
+these bindings. Unscoped launches clear inherited scope identity while retaining
+the proxy's existing default.
+
+Snapshots expose `contextPolicy` and a nonsecret `contextStatus`. The latter is a
+scope-store reading taken before opening the session. `observedAt` is the time of
+that reading; `effectiveInputTokens` uses Gobstopper's last request/base state and
+is not proof of the next request's effective limit.
+
+A scope survives close, daemon restart and resumable archive. Permanent agent
+deletion releases it only after confirmed provider shutdown. An ambiguous create
+leaves a private provisioning marker and blocks automatic retry: investigate the
+scope store before removing that marker, because scope creation is not idempotent.
+Do not close a scope while any provider process might still use it.
+
+The daemon advertises `agentContextPolicy` and `agentRoles`; the SDK refuses
+profile, policy or role creation against a host without them. The desktop/mobile
+profile editor in this port does not carry `role` or `contextPolicy`, so edit
+scoped profiles in the daemon config file rather than through the app.
+
 ## Provider options
 
 Set provider defaults in `agents.providers.<id>.options`. At agent creation, use

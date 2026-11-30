@@ -538,11 +538,13 @@ export interface AgentAttentionRequiredNotification {
 }
 
 type AgentConfigOverrides = Partial<Omit<AgentSessionConfig, "provider" | "cwd">>;
+/** A create names a provider, or a daemon profile that supplies one. */
+type CreateAgentConfig = CreateAgentRequestMessage["config"];
 
 export interface CreateAgentRequestOptions extends AgentConfigOverrides {
   agentId?: string;
   onEvent?: (snapshot: CreationSnapshot) => void;
-  config?: AgentSessionConfig;
+  config?: CreateAgentConfig;
   provider?: AgentProvider;
   cwd?: string;
   env?: CreateAgentRequestMessage["env"];
@@ -3610,15 +3612,33 @@ export class DaemonClient {
     }
     if (options.background !== undefined) this.requireBackgroundCreation(options);
     if (options.metadata !== undefined) this.requireEntityMetadata();
-    const config = resolveAgentConfig(options);
+    const config = this.resolveCreateAgentConfig(options);
+    const legacyConfig = this.legacyCreateConfig(config);
     const result = await this.creations.createAgent({
       ...options,
-      config: this.carriesLegacyOptions(config)
-        ? await this.routeLegacyCreateConfig(config)
-        : config,
+      config: legacyConfig ? await this.routeLegacyCreateConfig(legacyConfig) : config,
     });
     if (result.error || !result.agent) throw new Error(result.error ?? "Agent creation failed");
     return result.agent;
+  }
+
+  private resolveCreateAgentConfig(options: CreateAgentRequestOptions): CreateAgentConfig {
+    const config = resolveAgentConfig(options);
+    const features = this.lastServerInfoMessage?.features;
+    if ((config.profileId || config.contextPolicy) && features?.agentContextPolicy !== true) {
+      throw new Error("Update the host to create agents with profiles or context policy.");
+    }
+    if ((config.profileId || config.role) && features?.agentRoles !== true) {
+      throw new Error("Update the host to create agents with role snapshots or profiles.");
+    }
+    return config;
+  }
+
+  // A profile-only create reaches only a host that resolves profiles and reads current options.
+  private legacyCreateConfig(config: CreateAgentConfig): AgentSessionConfig | null {
+    if (!config.provider) return null;
+    const concrete: AgentSessionConfig = { ...config, provider: config.provider };
+    return this.carriesLegacyOptions(concrete) ? concrete : null;
   }
 
   /**
@@ -5696,10 +5716,9 @@ export class DaemonClient {
       throw new Error("Configure background on the workspace, not its initial agent.");
     if (input.metadata !== undefined || input.agent?.metadata !== undefined)
       this.requireEntityMetadata();
-    let agentConfig = input.agent ? resolveAgentConfig(input.agent) : undefined;
-    if (agentConfig && this.carriesLegacyOptions(agentConfig)) {
-      agentConfig = await this.routeLegacyCreateConfig(agentConfig);
-    }
+    let agentConfig = input.agent ? this.resolveCreateAgentConfig(input.agent) : undefined;
+    const legacyAgentConfig = agentConfig ? this.legacyCreateConfig(agentConfig) : null;
+    if (legacyAgentConfig) agentConfig = await this.routeLegacyCreateConfig(legacyAgentConfig);
     const result = await this.creations.createWorkspace({
       ...input,
       requestId: resolvedRequestId,
@@ -8526,7 +8545,7 @@ export class DaemonClient {
   }
 }
 
-function resolveAgentConfig(options: CreateAgentRequestOptions): AgentSessionConfig {
+function resolveAgentConfig(options: CreateAgentRequestOptions): CreateAgentConfig {
   const {
     config,
     provider,
@@ -8553,7 +8572,7 @@ function resolveAgentConfig(options: CreateAgentRequestOptions): AgentSessionCon
     ...overrides
   } = options;
 
-  const baseConfig: Partial<AgentSessionConfig> = {
+  const baseConfig: Partial<CreateAgentConfig> = {
     ...(provider ? { provider } : {}),
     ...(cwd ? { cwd } : {}),
     ...overrides,
@@ -8561,13 +8580,12 @@ function resolveAgentConfig(options: CreateAgentRequestOptions): AgentSessionCon
 
   const merged = config ? { ...baseConfig, ...config } : baseConfig;
 
-  if (!merged.provider || !merged.cwd) {
-    throw new Error("createAgent requires provider and cwd");
+  if ((!merged.provider && !merged.profileId) || !merged.cwd) {
+    throw new Error("createAgent requires provider or profileId, and cwd");
   }
 
   return {
     ...merged,
-    provider: merged.provider,
     cwd: merged.cwd,
   };
 }

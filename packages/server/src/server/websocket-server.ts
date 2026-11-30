@@ -2295,6 +2295,8 @@ export class VoiceAssistantWebSocketServer {
         usageSources: true,
         providerInstallation: true,
         ownedSubscriptions: true,
+        agentRoles: true,
+        agentContextPolicy: true,
         providerOptionControls: true,
         entityMetadata: true,
         diffSubscription: true,

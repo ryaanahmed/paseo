@@ -28,6 +28,8 @@ import {
 } from "./intent.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { foldFeatureValues, type LegacyFeatureValues } from "../option-controls.js";
+import type { AgentProfile } from "@getpaseo/protocol/agent-profile";
+import { resolveAgentProfile } from "./profile.js";
 
 /** How a workspace this creation makes inherits its creator's visibility. */
 interface McpWorkspaceIntent {
@@ -39,6 +41,8 @@ export interface CreateAgentCommandDependencies {
   finishSubscriptions?: FinishSubscriptions;
   agentManager: AgentManager;
   agentStorage: AgentStorage;
+  /** Daemon launch profiles that an MCP creation may name by profileId. */
+  getAgentProfiles?: () => readonly AgentProfile[];
   logger: Logger;
   paseoHome?: string;
   worktreesRoot?: string;
@@ -78,7 +82,8 @@ export interface CreateAgentFromSessionInput {
 
 export interface CreateAgentFromMcpInput {
   kind: "mcp";
-  provider: string;
+  /** Optional when config.profileId names a daemon profile that supplies it. */
+  provider?: string;
   title: string;
   initialPrompt?: string;
   config?: Partial<AgentSessionConfig>;
@@ -286,11 +291,36 @@ async function resolveSessionCreateAgent(
   };
 }
 
+// An explicit provider/model wins over the selected profile's.
+function resolveMcpProfileConfig(
+  dependencies: CreateAgentCommandDependencies,
+  input: CreateAgentFromMcpInput,
+): Partial<AgentSessionConfig> & { provider: string } {
+  const explicitProvider = input.provider ? resolveProviderModel(input.provider) : undefined;
+  return resolveAgentProfile(
+    {
+      ...input.config,
+      ...(explicitProvider
+        ? {
+            provider: explicitProvider.provider,
+            model: explicitProvider.model ?? input.config?.model,
+          }
+        : {}),
+    },
+    dependencies.getAgentProfiles?.() ?? [],
+  );
+}
+
 async function resolveMcpCreateAgent(
   dependencies: CreateAgentCommandDependencies,
   input: CreateAgentFromMcpInput,
 ): Promise<ResolvedCreateAgent> {
-  const resolvedProviderModel = resolveProviderModel(input.provider);
+  const profileConfig = resolveMcpProfileConfig(dependencies, input);
+  input = { ...input, config: profileConfig };
+  const resolvedProviderModel: ResolvedProviderModel = {
+    provider: profileConfig.provider,
+    model: profileConfig.model,
+  };
   const provider = resolvedProviderModel.provider;
   const parentAgent = input.callerAgentId
     ? requireParentAgent(dependencies.agentManager, input.callerAgentId)

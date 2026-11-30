@@ -11,6 +11,7 @@ import {
   type AgentCreateSessionOptions,
   type AgentOptionControl,
   type AgentLaunchContext,
+  type CodexCustomProviderConfig,
   type AgentResumeSessionOptions,
   type AgentMode,
   type AgentModelDefinition,
@@ -3708,11 +3709,6 @@ function normalizeOpenAICompatibleBaseUrl(value: string): string | null {
     return withoutTrailingSlashes;
   }
   return `${withoutTrailingSlashes}/v1`;
-}
-
-interface CodexCustomProviderConfig {
-  model_provider: string;
-  model_providers: Record<string, Record<string, unknown>>;
 }
 
 function buildCodexCustomProviderConfig(
@@ -8204,11 +8200,19 @@ export class CodexAppServerAgentClient implements AgentClient {
     };
   }
 
-  private sessionDeps(launchEnv: Record<string, string> | undefined): CodexAppServerAgentDeps {
+  getLaunchEnvironment(): Record<string, string> | undefined {
+    return this.runtimeSettings?.env;
+  }
+
+  private sessionDeps(
+    launchEnv: Record<string, string> | undefined,
+    codexConfig?: CodexCustomProviderConfig,
+  ): CodexAppServerAgentDeps {
     return {
       ...this.deps,
       codexHome: resolveCodexHomeDir(buildCodexAppServerEnv(this.runtimeSettings, launchEnv)),
-      customCodexConfig: this.customProviderConfig(),
+      // A context scope's dedicated route replaces the account's custom provider.
+      customCodexConfig: codexConfig ?? this.customProviderConfig(),
     };
   }
 
@@ -8350,7 +8354,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       null,
       this.logger,
       async () => spawn(),
-      { ...this.sessionDeps(launchContext?.env), environment },
+      { ...this.sessionDeps(launchContext?.env, launchContext?.codexConfig), environment },
       options?.persistSession === false,
       goalsEnabled,
       autoReviewEnabled,
@@ -8388,7 +8392,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       handle,
       this.logger,
       async () => spawn(),
-      { ...this.sessionDeps(launchContext?.env), environment },
+      { ...this.sessionDeps(launchContext?.env, launchContext?.codexConfig), environment },
       false,
       goalsEnabled,
       autoReviewEnabled,

@@ -264,13 +264,16 @@ export interface PaseoWorkspaceActions {
 }
 
 type PaseoAgentSessionConfig = CreateAgentRequestMessage["config"];
-export type PaseoAgentProvider = PaseoAgentSessionConfig["provider"];
+export type PaseoAgentProvider = NonNullable<PaseoAgentSessionConfig["provider"]>;
 
 export type PaseoProviderFeatureValues = Record<string, unknown>;
 
 export interface PaseoAgentConfig {
-  /** Provider and model in `provider/model` format. */
-  provider: string;
+  /** Provider and model in `provider/model` format, or select a daemon profile. */
+  provider?: string;
+  profileId?: PaseoAgentSessionConfig["profileId"];
+  role?: PaseoAgentSessionConfig["role"];
+  contextPolicy?: PaseoAgentSessionConfig["contextPolicy"];
   modeId?: PaseoAgentSessionConfig["modeId"];
   thinkingOptionId?: PaseoAgentSessionConfig["thinkingOptionId"];
   /** @deprecated Put these in `options`; they are folded into it on send. */
@@ -683,7 +686,9 @@ function toDaemonAgentCreateOptions(
   } = agentConfig;
   // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. An explicit option wins.
   const providerOptions = featureValues ? { ...featureValues, ...ownOptions } : ownOptions;
-  const { provider, model } = parseProviderModel(providerModel);
+  const { provider, model } = providerModel
+    ? parseProviderModel(providerModel)
+    : { provider: undefined, model: undefined };
   const relationship = parent ? encodeParent(parent, serverId) : {};
   return {
     ...requestOptions,
