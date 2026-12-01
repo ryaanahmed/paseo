@@ -183,6 +183,21 @@ export class ClaudeRuntimeSafety {
     );
   }
 
+  /** Each condition that makes canStopRuntime false, named for a refusal message. */
+  describeHold(): string[] {
+    if (this.inventoryState === "unknown" && !this.turnSeen) return [];
+    const holds: string[] = [];
+    if (this.inventoryState !== "supported")
+      holds.push(`background_inventory_${this.inventoryState}`);
+    if (this.sessionCrons > 0) holds.push(`session_crons=${this.sessionCrons}`);
+    if (this.sessionCronsUnknown) holds.push("session_crons_unknown");
+    if (this.liveTasks.length > 0) holds.push(`live_background_tasks=${this.liveTasks.length}`);
+    if (this.awaitingNotifications.size > 0) {
+      holds.push(`undelivered_task_notifications=${this.awaitingNotifications.size}`);
+    }
+    return holds;
+  }
+
   canStop(id: string): boolean {
     return this.buildInventory().some((item) => item.id === id && item.canStop);
   }

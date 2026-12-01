@@ -2591,7 +2591,9 @@ export class AgentManager {
         try {
           const { execution, record } = await this.verifyRetirementIdentity(agentId, expected);
           const session = this.agents.get(agentId);
-          if (hasPendingDelivery()) throw new Error("agent_runtime_retirement_busy");
+          if (hasPendingDelivery()) {
+            throw new Error("agent_runtime_retirement_busy: pending_delivery");
+          }
           if (session) {
             await this.closeExactIdleRuntime({
               session,
@@ -2647,14 +2649,22 @@ export class AgentManager {
       this.agents.get(agentId) === session &&
       this.runtimeIsQuiescent(session);
     await this.drainSessionEvents(agentId);
-    if (
-      !canClose() ||
-      (session.session.canStopRuntime && !(await session.session.canStopRuntime()))
-    ) {
-      throw new Error("agent_runtime_retirement_busy");
+    // The owner decides between waiting and starting a fresh agent from the reason.
+    if (!canClose()) {
+      let reason = "runtime_not_quiescent";
+      if (archived) reason = "archived";
+      else if (hasPendingDelivery()) reason = "pending_delivery";
+      else if (this.agents.get(agentId) !== session) reason = "session_replaced";
+      throw new Error(`agent_runtime_retirement_busy: ${reason}`);
+    }
+    if (session.session.canStopRuntime && !(await session.session.canStopRuntime())) {
+      const holds = session.session.describeRuntimeHold?.() ?? [];
+      throw new Error(
+        `agent_runtime_retirement_busy: provider_cannot_stop ${holds.join(",") || "unspecified"}`,
+      );
     }
     if (!(await this.closeAgentRuntime(agentId, canClose))) {
-      throw new Error("agent_runtime_retirement_busy");
+      throw new Error("agent_runtime_retirement_busy: close_refused");
     }
   }
 

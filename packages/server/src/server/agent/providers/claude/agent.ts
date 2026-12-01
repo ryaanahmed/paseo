@@ -3477,6 +3477,17 @@ class ClaudeAgentSession implements AgentSession {
     return this.isRuntimeSafeToStop();
   }
 
+  describeRuntimeHold(): string[] {
+    const holds: string[] = [];
+    if (this.activeForegroundTurnId) holds.push("foreground_turn");
+    if (this.autonomousTurn) holds.push("autonomous_turn");
+    if (this.mainTurnInFlight) holds.push("main_turn_in_flight");
+    if (this.unstartedMessageUuids.size > 0) holds.push("unstarted_messages");
+    if (this.pendingPermissions.size > 0) holds.push("pending_permissions");
+    if (this.processingSdkMessages > 0) holds.push("processing_messages");
+    return [...holds, ...this.runtimeSafety.describeHold()];
+  }
+
   private isRuntimeSafeToStop(): boolean {
     return (
       !this.activeForegroundTurnId &&
