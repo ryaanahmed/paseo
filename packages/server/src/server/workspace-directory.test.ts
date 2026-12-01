@@ -84,6 +84,7 @@ class WorkspaceStatus {
     logger: createTestLogger(),
     projectRegistry: { list: async () => [this.project] },
     workspaceRegistry: {
+      listAll: async () => this.workspaces,
       listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
       get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
     },
@@ -639,6 +640,7 @@ describe("WorkspaceDirectory empty projects", () => {
       logger: createTestLogger(),
       projectRegistry: { list: async () => input.projects },
       workspaceRegistry: {
+        listAll: async () => input.workspaces,
         listActive: async () => input.workspaces.filter((w) => !w.archivedAt),
         get: async (id) => input.workspaces.find((w) => w.workspaceId === id) ?? null,
       },
@@ -733,7 +735,7 @@ describe("WorkspaceDirectory empty projects", () => {
     expect(result.emptyProjects.map((p) => p.projectId)).toEqual(["empty"]);
   });
 
-  test("hides background workspaces and counts their project as empty unless includeBackground", async () => {
+  test("hides background workspaces and their background-only project unless includeBackground", async () => {
     const directory = makeDirectory({
       projects: [project({ projectId: "hidden-only" })],
       workspaces: [
@@ -757,7 +759,7 @@ describe("WorkspaceDirectory empty projects", () => {
       filter: { query: "helper" },
     });
     expect(hidden.entries).toEqual([]);
-    expect(hidden.emptyProjects.map((p) => p.projectId)).toEqual(["hidden-only"]);
+    expect(hidden.emptyProjects).toEqual([]);
 
     const shown = await directory.listFetchEntries({
       type: "fetch_workspaces_request",
@@ -766,6 +768,52 @@ describe("WorkspaceDirectory empty projects", () => {
     });
     expect(shown.entries.map((entry) => entry.id)).toEqual(["ws-internal"]);
     expect(shown.emptyProjects).toEqual([]);
+  });
+
+  test("reports a project as empty by its workspace history, archived ones included", async () => {
+    const record = (workspaceId: string, projectId: string, background: boolean) => ({
+      workspaceId,
+      projectId,
+      cwd: `/workspace/${workspaceId}`,
+      kind: "directory" as const,
+      displayName: workspaceId,
+      createdAt: NOW,
+      updatedAt: NOW,
+      archivedAt: NOW,
+      background,
+    });
+    const directory = makeDirectory({
+      projects: [
+        project({ projectId: "never-used" }),
+        project({ projectId: "archived-background" }),
+        project({ projectId: "archived-foreground" }),
+        project({ projectId: "archived-mixed" }),
+      ],
+      workspaces: [
+        record("ws-bg", "archived-background", true),
+        record("ws-fg", "archived-foreground", false),
+        record("ws-mixed-bg", "archived-mixed", true),
+        record("ws-mixed-fg", "archived-mixed", false),
+      ],
+    });
+
+    const listed = await directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "r1",
+    });
+    expect(listed.emptyProjects.map((p) => p.projectId)).toEqual([
+      "never-used",
+      "archived-foreground",
+      "archived-mixed",
+    ]);
+    expect((await directory.listEmptyProjects()).map((p) => p.projectId)).toEqual([
+      "never-used",
+      "archived-foreground",
+      "archived-mixed",
+    ]);
+    expect(
+      (await directory.listEmptyProjects({ includeBackground: true })).map((p) => p.projectId),
+    ).toContain("archived-background");
   });
 
   test("pre-filters active persisted records before building descriptors on single-id, projectId, and default listings", async () => {
@@ -824,6 +872,7 @@ describe("WorkspaceDirectory empty projects", () => {
       logger: createTestLogger(),
       projectRegistry: { list: async () => projects },
       workspaceRegistry: {
+        listAll: async () => workspaces,
         listActive: async () => workspaces.filter((w) => !w.archivedAt),
         get: async (id) => workspaces.find((w) => w.workspaceId === id) ?? null,
       },
@@ -995,6 +1044,10 @@ test("Git observation targets exclude archived records without hydrating app des
     workspaceRegistry: {
       get: async () => null,
       listActive: async () => [
+        workspace("observed", "active"),
+        workspace("hidden-project", "archived"),
+      ],
+      listAll: async () => [
         workspace("observed", "active"),
         workspace("hidden-project", "archived"),
       ],

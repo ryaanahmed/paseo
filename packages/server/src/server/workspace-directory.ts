@@ -75,6 +75,7 @@ export interface WorkspaceDirectoryDeps {
     list(): Promise<PersistedProjectRecord[]>;
   };
   workspaceRegistry: {
+    listAll(): Promise<PersistedWorkspaceRecord[]>;
     listActive(): Promise<PersistedWorkspaceRecord[]>;
     get(id: string): Promise<PersistedWorkspaceRecord | null>;
     isPublicationDeferred?(workspaceId: string): boolean;
@@ -630,18 +631,43 @@ export class WorkspaceDirectory {
   async listEmptyProjects(options?: {
     includeBackground?: boolean;
   }): Promise<WorkspaceProjectDescriptor[]> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
+    const [persistedWorkspaces, allWorkspaces, persistedProjects] = await Promise.all([
       this.deps.workspaceRegistry.listActive(),
+      this.deps.workspaceRegistry.listAll(),
       this.deps.projectRegistry.list(),
     ]);
-    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, options);
+    return this.emptyProjectsFromRecords(
+      persistedWorkspaces,
+      allWorkspaces,
+      persistedProjects,
+      options,
+    );
   }
 
   private emptyProjectsFromRecords(
     persistedWorkspaces: PersistedWorkspaceRecord[],
+    allWorkspaces: PersistedWorkspaceRecord[],
     persistedProjects: PersistedProjectRecord[],
     options?: { includeBackground?: boolean },
   ): WorkspaceProjectDescriptor[] {
+    // A project that has only ever held background workspaces, archived ones
+    // included, was created for a hidden agent. It is hidden with them rather
+    // than drawn as an empty project.
+    const backgroundOnlyProjectIds = new Set<string>();
+    if (options?.includeBackground !== true) {
+      const projectIdsWithForegroundWorkspace = new Set<string>();
+      for (const workspace of allWorkspaces) {
+        if (workspace.background) {
+          backgroundOnlyProjectIds.add(workspace.projectId);
+        } else {
+          projectIdsWithForegroundWorkspace.add(workspace.projectId);
+        }
+      }
+      for (const projectId of projectIdsWithForegroundWorkspace) {
+        backgroundOnlyProjectIds.delete(projectId);
+      }
+    }
+
     // A project whose only workspaces are hidden reads as empty to that caller.
     const projectIdsWithActiveWorkspaces = new Set(
       persistedWorkspaces
@@ -655,7 +681,10 @@ export class WorkspaceDirectory {
     );
     return persistedProjects
       .filter(
-        (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
+        (project) =>
+          !project.archivedAt &&
+          !projectIdsWithActiveWorkspaces.has(project.projectId) &&
+          !backgroundOnlyProjectIds.has(project.projectId),
       )
       .map((project) => ({
         projectId: project.projectId,
@@ -764,8 +793,9 @@ export class WorkspaceDirectory {
   }> {
     const filter = request.filter;
     const sort = this.pager.normalizeSort(request.sort);
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
+    const [persistedWorkspaces, allWorkspaces, persistedProjects] = await Promise.all([
       this.deps.workspaceRegistry.listActive(),
+      this.deps.workspaceRegistry.listAll(),
       this.deps.projectRegistry.list(),
     ]);
     const activeRecords = activeWorkspaceRecords(persistedWorkspaces, persistedProjects).filter(
@@ -802,7 +832,7 @@ export class WorkspaceDirectory {
     const projectIdFilter = filter?.projectId?.trim();
     const emptyProjects = cursorToken
       ? []
-      : this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, {
+      : this.emptyProjectsFromRecords(persistedWorkspaces, allWorkspaces, persistedProjects, {
           includeBackground: filter?.includeBackground,
         }).filter((project) => !projectIdFilter || project.projectId === projectIdFilter);
 
