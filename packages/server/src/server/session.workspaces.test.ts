@@ -3150,6 +3150,44 @@ test("fetch_agent_history_request pages archived historical rows separately", as
   expect(session.agentUpdates.hasSubscription()).toBe(false);
 });
 
+test("inclusive history lists an archived worker after its workspace is purged", async () => {
+  const emitted: SessionOutboundMessage[] = [];
+  const session = createSessionForWorkspaceTests();
+  const cwd = path.resolve("/tmp/purged-worker");
+  const workspaceId = "wks_purged";
+  const agent = {
+    ...makeAgent({
+      id: "archived-worker",
+      cwd,
+      workspaceId,
+      status: "closed",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+    }),
+    archivedAt: "2026-03-02T12:00:00.000Z",
+  };
+  session.workspaceRegistry.get = async () => null;
+  session.listAgentPayloads = async () => [agent];
+  session.emit = (message) => {
+    if (isSessionOutboundMessage(message)) emitted.push(message);
+  };
+
+  await session.handleMessage({
+    type: "fetch_agent_history_request",
+    requestId: "req-purged-history",
+    filter: { includeBackground: true },
+  });
+  const response = filterByType(emitted, "fetch_agent_history_response")[0];
+  expect(response?.payload.entries).toEqual([
+    {
+      agent,
+      project: expect.objectContaining({
+        projectKey: workspaceId,
+        checkout: expect.objectContaining({ cwd }),
+      }),
+    },
+  ]);
+});
+
 test("fetch_agent_history_request filters across history and paginates chronologically", async () => {
   const emitted: SessionOutboundMessage[] = [];
   const session = createSessionForWorkspaceTests();

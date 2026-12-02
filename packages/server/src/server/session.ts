@@ -1718,7 +1718,7 @@ export class Session {
     if (!this.wantsEvent("project.update")) return;
     const visible =
       update.kind === "upsert" &&
-      (await this.workspaceDirectory.listDiscoveryProjects(update.project.projectId)).length > 0;
+      (await this.workspaceDirectory.listDiscoveryProjects(update.project)).length > 0;
     const projectedPayload =
       update.kind === "remove"
         ? update
@@ -6408,6 +6408,32 @@ export class Session {
     return placementsByWorkspaceId;
   }
 
+  private async buildRetiredWorkspacePlacement(
+    agent: AgentSnapshotPayload,
+  ): Promise<ProjectPlacementPayload | null> {
+    const { workspaceId, cwd } = agent;
+    if (!agent.archivedAt || !workspaceId || (await this.workspaceRegistry.get(workspaceId))) {
+      return null;
+    }
+    // Inclusive history requires placement on the wire. Use the retained
+    // agent's directory and identity without allocating another project.
+    const name = basename(cwd) || cwd;
+    return {
+      projectKey: workspaceId,
+      projectName: name,
+      workspaceName: name,
+      checkout: {
+        cwd,
+        isGit: false,
+        currentBranch: null,
+        remoteUrl: null,
+        worktreeRoot: null,
+        isPaseoOwnedWorktree: false,
+        mainRepoRoot: null,
+      },
+    };
+  }
+
   private async collectFetchAgentsEntries(params: {
     candidates: AgentSnapshotPayload[];
     limit: number;
@@ -6426,7 +6452,10 @@ export class Session {
       const batch = candidates.slice(start, start + batchSize);
       const batchEntries = await Promise.all(
         batch.map(async (agent) => {
-          const project = await getPlacement(agent.workspaceId);
+          const registeredProject = await getPlacement(agent.workspaceId);
+          const project =
+            registeredProject ??
+            (filter?.includeBackground ? await this.buildRetiredWorkspacePlacement(agent) : null);
           return project ? { agent, project } : null;
         }),
       );

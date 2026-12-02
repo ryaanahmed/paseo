@@ -666,15 +666,15 @@ export class WorkspaceDirectory {
     );
   }
 
-  async listDiscoveryProjects(projectId?: string): Promise<PersistedProjectRecord[]> {
+  async listDiscoveryProjects(
+    projection?: PersistedProjectRecord,
+  ): Promise<PersistedProjectRecord[]> {
     const [workspaces, projects] = await Promise.all([
       this.deps.workspaceRegistry.listAll(),
-      this.deps.projectRegistry.list(),
+      projection ? Promise.resolve([projection]) : this.deps.projectRegistry.list(),
     ]);
     const backgroundOnly = backgroundOnlyProjectIds(workspaces, projects);
-    const candidates = projects.filter(
-      (project) => !project.archivedAt && (!projectId || project.projectId === projectId),
-    );
+    const candidates = projects.filter((project) => !project.archivedAt);
     const hiddenProjects = new Set(
       candidates
         .filter((project) => backgroundOnly.has(project.projectId))
