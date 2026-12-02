@@ -59,6 +59,7 @@ interface PluginRuntimePort {
   restoreWorktree?: PluginWorktreeManagerRuntime["restoreWorktree"];
   catalog: PluginRuntime["catalog"];
   invoke(pluginId: string, method: string, input: unknown): Promise<unknown>;
+  withCompletionWatchSnapshot?: PluginRuntime["withCompletionWatchSnapshot"];
   startSubscription: PluginRuntime["startSubscription"];
   getLogs(pluginId: string): PluginLogEntry[];
   clearLogs(pluginId: string): void;
@@ -632,6 +633,12 @@ export class PluginService {
 
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown> {
     return this.runtime.invoke(pluginId, method, input);
+  }
+
+  withCompletionWatchSnapshot<T>(
+    operation: (registering: ReadonlySet<string> | null) => Promise<T>,
+  ): Promise<T> {
+    return this.runtime.withCompletionWatchSnapshot?.(operation) ?? operation(null);
   }
 
   subscribePluginRpc(pluginId: string, method: string, input: unknown): PluginRuntimeSubscription {

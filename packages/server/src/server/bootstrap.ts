@@ -4,6 +4,7 @@ import {
   AGENT_RECORD_RETENTION_MS,
   canExpireAgent,
   readLegacyQueue,
+  readPendingCompletionSubmissions,
 } from "./agent-record-retention.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
@@ -1014,7 +1015,12 @@ export async function createPaseoDaemon(
   const executionStore = new AgentExecutionStore(
     path.join(config.paseoHome, "runtime", "agent-executions"),
   );
+  const executionReadStarted = performance.now();
   await executionStore.initialize();
+  logger.info(
+    { durationMs: performance.now() - executionReadStarted },
+    "Agent execution store initialized",
+  );
   const agentManager = new AgentManager({
     contextManager: new GobstopperContextManager({
       stateDirectory: path.join(config.paseoHome, "runtime", "context-scopes"),
@@ -1179,11 +1185,18 @@ export async function createPaseoDaemon(
       });
     }
 
-    const executions = await executionStore.expire(
-      cutoff,
-      queue.protectedAgents,
-      withInactiveAgent,
-    );
+    const executions = await pluginRuntime.withCompletionWatchSnapshot(async (registering) => {
+      let pending: Set<string> | null = null;
+      if (registering) {
+        try {
+          pending = await readPendingCompletionSubmissions(config.paseoHome);
+          for (const key of registering) pending.add(key);
+        } catch (err) {
+          logger.warn({ err }, "Failed to read pending completion watches");
+        }
+      }
+      return executionStore.expire(cutoff, queue.protectedAgents, pending, withInactiveAgent);
+    });
     let messages = 0;
     for (const message of queue.settled) {
       await withInactiveAgent(message.agentId, async () => {

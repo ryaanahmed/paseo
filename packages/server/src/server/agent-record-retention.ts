@@ -5,6 +5,9 @@ import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
 import { PARENT_AGENT_ID_LABEL, PARENT_SERVER_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { z } from "zod";
 
+export const DURABLE_COMPLETION_PLUGIN_ID = "durable-completion";
+export const COMPLETION_WATCH_RPC = "completion.watch";
+
 // The worker can reconcile a restart hours later, and the plugin revisits
 // recent failures for a day. Leave a week for delayed observation.
 export const AGENT_RECORD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -57,38 +60,95 @@ function hasOutcome(execution: AgentExecution): boolean {
 export function selectExpiredExecutions(
   records: Iterable<AgentExecution>,
   cutoff: number,
+  pendingSubmissions: ReadonlySet<string> | null,
 ): Set<AgentExecution> {
   const unresolved = new Set<string>();
-  const keyed = new Set<string>();
+  const retained = new Set<string>();
+  const submissions = new Set<string>();
+  const ambiguous = new Set<string>();
   const latestStarts = new Map<string, string>();
-  const candidates: AgentExecution[] = [];
+  const candidates: { record: AgentExecution; submission: string | undefined }[] = [];
   for (const record of records) {
-    // Restart settlement can also need a later completed turn from this agent.
+    // The historical restart reader can need the later turn until the return is persisted.
     if (!hasOutcome(record)) unresolved.add(record.agentId);
-    // Durable completion can query a keyed submission indefinitely. This store
-    // cannot infer delivery from the age or status of the execution.
-    if (record.clientMessageId !== undefined) keyed.add(record.agentId);
+    const submission =
+      record.clientMessageId === undefined
+        ? undefined
+        : recordKey(record.agentId, record.clientMessageId);
+    if (submission) {
+      if (submissions.has(submission)) ambiguous.add(submission);
+      submissions.add(submission);
+    }
     const latest = latestStarts.get(record.agentId);
     if (latest === undefined || latest.localeCompare(record.startedAt) < 0) {
       latestStarts.set(record.agentId, record.startedAt);
     }
     if (
-      record.clientMessageId === undefined &&
+      (!submission || (pendingSubmissions && !pendingSubmissions.has(submission))) &&
       hasOutcome(record) &&
       isOld(record.finishedAt, cutoff) &&
       isOld(record.updatedAt, cutoff) &&
       isOld(record.startedAt, cutoff)
     ) {
-      candidates.push(record);
+      candidates.push({ record, submission });
+    } else {
+      retained.add(record.agentId);
     }
   }
+  // Age must never turn a conflicting submission or latest query into a different answer.
+  for (const { record, submission } of candidates) {
+    if (submission && ambiguous.has(submission)) retained.add(record.agentId);
+  }
   return new Set(
-    candidates.filter((record) => {
-      if (unresolved.has(record.agentId)) return false;
-      // Keep the latest result (and any tie) if older keyed entries will remain.
-      return !keyed.has(record.agentId) || latestStarts.get(record.agentId) !== record.startedAt;
-    }),
+    candidates
+      .filter(
+        ({ record, submission }) =>
+          !unresolved.has(record.agentId) &&
+          (!submission || !ambiguous.has(submission)) &&
+          (!retained.has(record.agentId) || latestStarts.get(record.agentId) !== record.startedAt),
+      )
+      .map(({ record }) => record),
   );
+}
+
+// Read the durable-completion store's persisted identity and delivery state.
+// This path also serves offline maintenance, when the plugin cannot answer RPCs.
+export const CompletionSubmission = z.object({
+  agentId: z.string().min(1).max(200),
+  clientMessageId: z.string().min(1).max(200),
+});
+
+const CompletionWatch = CompletionSubmission.extend({
+  id: z.string().regex(/^[a-zA-Z0-9._-]{1,128}$/),
+  state: z.enum(["pending", "delivering", "delivered", "unknown", "blocked", "canceled"]),
+});
+
+export async function readPendingCompletionSubmissions(home: string): Promise<Set<string>> {
+  const directory = path.join(home, "plugin-data", DURABLE_COMPLETION_PLUGIN_ID);
+  const names = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  });
+  const files = names.filter(({ name }) => name.endsWith(".json"));
+  const pending = new Set<string>();
+  for (let start = 0; start < files.length; start += 32) {
+    const watches = await Promise.all(
+      files.slice(start, start + 32).map(async (entry) => {
+        if (!entry.isFile()) throw new Error("Unexpected completion watch entry");
+        const contents = await readFile(path.join(directory, entry.name), "utf8");
+        const watch = CompletionWatch.parse(JSON.parse(contents));
+        const hash = createHash("sha256").update(watch.id).digest("hex");
+        if (entry.name !== `${hash}.json`) throw new Error("Completion watch identity mismatch");
+        return watch;
+      }),
+    );
+    for (const watch of watches) {
+      if (watch.state === "pending" || watch.state === "delivering") {
+        pending.add(recordKey(watch.agentId, watch.clientMessageId));
+      }
+    }
+  }
+  return pending;
 }
 
 const LegacyQueueRecord = z.object({

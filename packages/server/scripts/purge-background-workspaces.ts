@@ -7,6 +7,7 @@ import {
   AGENT_RECORD_RETENTION_MS,
   canExpireAgent,
   readLegacyQueue,
+  readPendingCompletionSubmissions,
   recordKey,
   selectExpiredExecutions,
 } from "../src/server/agent-record-retention.js";
@@ -230,10 +231,12 @@ async function main() {
     const projectIds = new Set<unknown>(empty.map((project) => project.projectId));
     const cutoff = now - AGENT_RECORD_RETENTION_MS;
     const queue = await readLegacyQueue(queueDirectory, cutoff);
+    const pendingSubmissions = await readPendingCompletionSubmissions(home);
     const executionFiles = await readExecutions(executionDirectory);
     const expiringExecutions = selectExpiredExecutions(
       executionFiles.map(({ record }) => record),
       cutoff,
+      pendingSubmissions,
     );
     const workspaceById = new Map(
       workspaces.map((workspace) => [workspace.workspaceId, workspace]),

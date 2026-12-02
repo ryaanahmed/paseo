@@ -68,6 +68,12 @@ import { PluginSessionSocket } from "./session-socket.js";
 import { InternalPluginChild } from "./internal-child.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
 import { PluginNotificationDispatcher, type ValidatedPluginNotification } from "./notifications.js";
+import {
+  COMPLETION_WATCH_RPC,
+  CompletionSubmission,
+  DURABLE_COMPLETION_PLUGIN_ID,
+  recordKey,
+} from "../agent-record-retention.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const WORKTREE_MANAGER_TIMEOUT_MS = 120_000;
@@ -131,6 +137,7 @@ interface PendingInvocation {
   /** Absent for requests without a deadline. */
   timeout?: ReturnType<typeof setTimeout>;
   report?: (report: ProviderUpdateReport) => void;
+  onUnconfirmed?: () => void;
 }
 
 interface PluginRequestOptions {
@@ -139,6 +146,7 @@ interface PluginRequestOptions {
   report?: (report: ProviderUpdateReport) => void;
   /** Overrides the default per-message timeout (e.g. shared budget across serial worktree managers). */
   timeoutMs?: number;
+  onUnconfirmed?: () => void;
 }
 
 interface LoadedPlugin {
@@ -387,6 +395,9 @@ function send(child: PluginChild, message: PluginProcessRequest): Promise<void> 
 }
 
 export class PluginRuntime {
+  private completionWatchSweep: Promise<unknown> | undefined;
+  private readonly completionWatchRegistrations = new Set<{ key: string }>();
+  private readonly unconfirmedCompletionWatchKeys = new Set<string>();
   private readonly plugins = new Map<string, LoadedPlugin>();
   private readonly pendingEvents = new Set<Promise<void>>();
   private readonly logTails = new Map<string, PluginLogTail>();
@@ -790,12 +801,51 @@ export class PluginRuntime {
     this.logTails.delete(pluginId);
   }
 
+  async withCompletionWatchSnapshot<T>(
+    operation: (registering: ReadonlySet<string> | null) => Promise<T>,
+  ): Promise<T> {
+    if (this.completionWatchSweep) return operation(null);
+    const registering = new Set(this.unconfirmedCompletionWatchKeys);
+    for (const { key } of this.completionWatchRegistrations) registering.add(key);
+
+    // A new registration cannot publish a reference between the snapshot and deletion.
+    const sweep = Promise.resolve().then(() => operation(registering));
+    this.completionWatchSweep = sweep;
+    try {
+      return await sweep;
+    } finally {
+      this.completionWatchSweep = undefined;
+    }
+  }
+
   async invoke(pluginId: string, method: string, input: unknown): Promise<unknown> {
+    const submission =
+      pluginId === DURABLE_COMPLETION_PLUGIN_ID && method === COMPLETION_WATCH_RPC
+        ? CompletionSubmission.safeParse(input).data
+        : undefined;
+    if (submission) {
+      while (this.completionWatchSweep) await this.completionWatchSweep.catch(() => undefined);
+    }
     const loaded = this.plugins.get(pluginId);
     if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     if (!loaded.methods.has(method))
       throw new Error(`Plugin ${pluginId} does not contribute RPC ${method}`);
-    return this.request(loaded, { type: "invoke", requestId: randomUUID(), method, input });
+    const message = { type: "invoke", requestId: randomUUID(), method, input } as const;
+    if (!submission) return this.request(loaded, message);
+
+    const registration = { key: recordKey(submission.agentId, submission.clientMessageId) };
+    this.completionWatchRegistrations.add(registration);
+    try {
+      return await this.request(loaded, message, {
+        onUnconfirmed: () => {
+          // An unacknowledged handler may still publish its watch. The next daemon boot
+          // can build a fresh inventory once this process and its plugins have stopped.
+          this.unconfirmedCompletionWatchKeys.add(registration.key);
+        },
+      });
+    } finally {
+      this.completionWatchRegistrations.delete(registration);
+    }
   }
 
   /** Starts one subscriber's handler in the plugin process. */
@@ -1098,7 +1148,7 @@ export class PluginRuntime {
     message: Extract<PluginProcessRequest, { requestId: string }>,
     options: PluginRequestOptions = {},
   ): Promise<unknown> {
-    const { signal, report } = options;
+    const { signal, report, onUnconfirmed } = options;
     const child = loaded.child;
     const pluginId = loaded.id;
     if (!child) throw new Error(`Plugin ${pluginId} has no server entry`);
@@ -1124,6 +1174,7 @@ export class PluginRuntime {
         timeoutMs === null
           ? undefined
           : setTimeout(() => {
+              onUnconfirmed?.();
               loaded.pending.delete(requestId);
               signal?.removeEventListener("abort", cancel);
               if (message.type === "tool.call")
@@ -1159,8 +1210,10 @@ export class PluginRuntime {
         },
         timeout,
         report,
+        onUnconfirmed,
       });
       void send(child, message).catch((error) => {
+        onUnconfirmed?.();
         clearTimeout(timeout);
         signal?.removeEventListener("abort", cancel);
         loaded.pending.delete(requestId);
@@ -1876,6 +1929,7 @@ export class PluginRuntime {
   /** Rejects in-flight requests and closes open subscriptions with the reason. */
   private rejectPending(loaded: LoadedPlugin, message: string): void {
     for (const invocation of loaded.pending.values()) {
+      invocation.onUnconfirmed?.();
       clearTimeout(invocation.timeout);
       invocation.reject(new Error(message));
     }

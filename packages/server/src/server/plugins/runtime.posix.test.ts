@@ -9,6 +9,7 @@ import pino from "pino";
 import type { ProviderEvent, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentStreamEvent } from "../agent/agent-sdk-types.js";
+import { recordKey } from "../agent-record-retention.js";
 import { PluginAgentClientRegistry } from "../agent/plugin-provider.js";
 import { PluginRuntime } from "./runtime.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
@@ -1184,6 +1185,57 @@ export default function contribute(server: any) { server.registerProvider(provid
     await runtime.stopPluginById("pending");
 
     await rejection;
+  });
+
+  it("keeps completion watch registration outside the execution expiry snapshot", async () => {
+    const pluginId = "durable-completion";
+    const method = "completion.watch";
+    const input = { agentId: "agent", clientMessageId: "submission" };
+    const directory = await createPlugin(pluginId, "export default function contribute() {}");
+    const child = createReloadChild("completion", [], [method]);
+    const send = child.send.bind(child);
+    const invocation = Promise.withResolvers<string>();
+    let requestId: string | undefined;
+    child.send = (message: { type: string; requestId?: string }, callback) => {
+      if (message.type === "invoke" && message.requestId) {
+        requestId = message.requestId;
+        invocation.resolve(requestId);
+      }
+      return send(message, callback);
+    };
+    const runtime = createTestRuntime({ spawnChild: () => child });
+    onTestFinished(() => runtime.stopAll());
+    await runtime.startPlugin(pluginId, directory);
+
+    const release = Promise.withResolvers<void>();
+    const sweep = runtime.withCompletionWatchSnapshot(async (registering) => {
+      expect(registering).toEqual(new Set());
+      await release.promise;
+    });
+    const register = runtime.invoke(pluginId, method, input);
+    await Promise.resolve();
+    expect(requestId).toBeUndefined();
+
+    release.resolve();
+    await sweep;
+    const id = await invocation.promise;
+    await expect(
+      runtime.withCompletionWatchSnapshot(async (registering) => registering),
+    ).resolves.toEqual(new Set([recordKey(input.agentId, input.clientMessageId)]));
+    child.emitMessage({ type: "result", requestId: id, output: {} });
+    await register;
+    await expect(
+      runtime.withCompletionWatchSnapshot(async (registering) => registering),
+    ).resolves.toEqual(new Set());
+
+    const unconfirmed = expect(runtime.invoke(pluginId, method, input)).rejects.toThrow(
+      "Plugin stopped: durable-completion",
+    );
+    await runtime.stopPluginById(pluginId);
+    await unconfirmed;
+    await expect(
+      runtime.withCompletionWatchSnapshot(async (registering) => registering),
+    ).resolves.toEqual(new Set([recordKey(input.agentId, input.clientMessageId)]));
   });
 
   it("waits for asynchronous plugin cleanup before stopping", async () => {

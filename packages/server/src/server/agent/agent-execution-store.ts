@@ -91,12 +91,17 @@ export class AgentExecutionStore {
   async expire(
     cutoff: number,
     protectedAgents: ReadonlySet<string>,
+    pendingSubmissions: ReadonlySet<string> | null,
     withInactiveAgent: (agentId: string, remove: () => Promise<void>) => Promise<void>,
   ): Promise<number> {
     await this.initialize();
     await this.mutation;
     const candidates = new Set<string>();
-    for (const record of selectExpiredExecutions(this.records.values(), cutoff)) {
+    for (const record of selectExpiredExecutions(
+      this.records.values(),
+      cutoff,
+      pendingSubmissions,
+    )) {
       if (!protectedAgents.has(record.agentId)) candidates.add(record.agentId);
     }
 
@@ -105,10 +110,12 @@ export class AgentExecutionStore {
       await withInactiveAgent(agentId, () =>
         this.mutate(async () => {
           const records = this.recordsForAgent(agentId);
-          for (const record of selectExpiredExecutions(records, cutoff)) {
+          for (const record of selectExpiredExecutions(records, cutoff, pendingSubmissions)) {
             const id = key(agentId, record.executionId);
             await rm(path.join(this.directory, `${id}.json`), { force: true });
-            // Keyed submissions are retained, so their index is unchanged.
+            if (record.clientMessageId) {
+              this.submissions.delete(key(agentId, record.clientMessageId));
+            }
             this.records.delete(id);
             const keys = this.executionKeysByAgent.get(agentId)!;
             keys.delete(id);

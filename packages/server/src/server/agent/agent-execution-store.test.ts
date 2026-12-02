@@ -1,9 +1,15 @@
-import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import type { AgentExecution } from "@getpaseo/protocol/agent-execution";
-import { canExpireAgent, readLegacyQueue, recordKey } from "../agent-record-retention.js";
+import {
+  canExpireAgent,
+  readLegacyQueue,
+  readPendingCompletionSubmissions,
+  recordKey,
+} from "../agent-record-retention.js";
 import { AgentExecutionStore } from "./agent-execution-store.js";
 
 const directories: string[] = [];
@@ -126,34 +132,58 @@ test("latest execution refuses timestamp ties rather than choosing a replay pred
   });
 });
 
-test("expiry removes old cold evidence and protects unsettled pairs, keyed submissions and live agents", async () => {
+test("expiry removes old keyed evidence and protects pending watches, restart pairs and resume handles", async () => {
   const { directory, store } = await fixture();
   const cutoff = Date.parse("2026-11-25T00:00:00Z");
   const settled = { status: "completed", finishedAt: "2026-10-12T12:00:00.000Z" } as const;
   for (const [agentId, executionId, overrides] of [
-    ["gone", "expire", {}],
-    ["resumable", "keep", {}],
+    ["gone", "expire", { clientMessageId: "expired-message" }],
+    ["resumable", "keep", { clientMessageId: "expired-message" }],
     ["queued", "keep", {}],
     ["recent", "keep", { updatedAt: "2026-12-01T12:00:00.000Z" }],
     ["restart", "original", { status: "unknown", finishedAt: undefined }],
-    ["restart", "later", {}],
+    [
+      "restart",
+      "later",
+      { clientMessageId: "later-message", startedAt: "2026-10-12T12:01:00.000Z" },
+    ],
     ["keyed", "submission", { clientMessageId: "queued-message" }],
     ["keyed", "old", { startedAt: "2026-10-12T11:00:00.000Z" }],
     ["keyed", "latest", { startedAt: "2026-10-12T12:01:00.000Z" }],
     ["no-outcome", "missing-finish", { finishedAt: undefined }],
     ["no-outcome", "later", {}],
+    ["same-key-other-agent", "expire", { clientMessageId: "queued-message" }],
+    ["duplicate", "first", { clientMessageId: "ambiguous-message" }],
+    ["duplicate", "second", { clientMessageId: "ambiguous-message" }],
   ] satisfies [string, string, Partial<AgentExecution>][]) {
     await store.create(
       record(executionId, { ...settled, agentId, clientMessageId: undefined, ...overrides }),
     );
   }
 
-  const removed = await store.expire(cutoff, new Set(["queued"]), async (agentId, remove) => {
-    if (agentId !== "resumable") await remove();
-  });
-  expect(removed).toBe(2);
+  const pending = new Set([recordKey("keyed", "queued-message")]);
+  const old = "2026-10-12T12:00:00.000Z";
+  const resumable = {
+    archivedAt: old,
+    updatedAt: old,
+    lastStatus: "closed",
+    labels: {},
+    persistence: { sessionId: "resumable" },
+  };
+  const removed = await store.expire(
+    cutoff,
+    new Set(["queued"]),
+    pending,
+    async (agentId, remove) => {
+      if (canExpireAgent(agentId === "resumable" ? resumable : null, cutoff)) await remove();
+    },
+  );
+  expect(removed).toBe(3);
   for (const reader of [store, new AgentExecutionStore(directory)]) {
     expect(await reader.get("gone", { kind: "execution", executionId: "expire" })).toBeNull();
+    expect(
+      await reader.get("gone", { kind: "submission", clientMessageId: "expired-message" }),
+    ).toBeNull();
     expect(await reader.get("gone", { kind: "latest" })).toBeNull();
     expect(await reader.get("resumable", { kind: "latest" })).toMatchObject({
       executionId: "keep",
@@ -169,7 +199,60 @@ test("expiry removes old cold evidence and protects unsettled pairs, keyed submi
     ).toMatchObject({ executionId: "submission" });
     expect(await reader.get("keyed", { kind: "execution", executionId: "old" })).toBeNull();
     expect(await reader.get("keyed", { kind: "latest" })).toMatchObject({ executionId: "latest" });
+    await expect(
+      reader.get("duplicate", { kind: "submission", clientMessageId: "ambiguous-message" }),
+    ).rejects.toThrow("agent_execution_submission_ambiguous");
   }
+});
+
+test("an unavailable watch inventory preserves keyed evidence while allowing unkeyed expiry", async () => {
+  const { store } = await fixture();
+  const cutoff = Date.parse("2026-11-25T00:00:00Z");
+  const settled = { status: "completed", finishedAt: "2026-10-12T12:00:00.000Z" } as const;
+  await store.create(record("keyed", settled));
+  await store.create(
+    record("unkeyed", {
+      ...settled,
+      clientMessageId: undefined,
+      startedAt: "2026-10-12T11:00:00.000Z",
+    }),
+  );
+
+  expect(await store.expire(cutoff, new Set(), null, (_agentId, remove) => remove())).toBe(1);
+  expect(await store.get("worker", { kind: "submission", clientMessageId: "keyed" })).toMatchObject(
+    {
+      executionId: "keyed",
+    },
+  );
+});
+
+test("the pending inventory includes in-flight delivery and rejects an invalid watch identity", async () => {
+  const { directory: home } = await fixture();
+  expect(await readPendingCompletionSubmissions(home)).toEqual(new Set());
+  const directory = path.join(home, "plugin-data", "durable-completion");
+  await mkdir(directory, { recursive: true });
+  for (const state of ["pending", "delivering", "delivered", "unknown", "blocked", "canceled"]) {
+    const file = path.join(directory, `${createHash("sha256").update(state).digest("hex")}.json`);
+    await writeFile(
+      file,
+      JSON.stringify({ id: state, agentId: "worker", clientMessageId: state, state }),
+    );
+  }
+  expect(await readPendingCompletionSubmissions(home)).toEqual(
+    new Set([recordKey("worker", "pending"), recordKey("worker", "delivering")]),
+  );
+  await writeFile(
+    path.join(directory, "invalid.json"),
+    JSON.stringify({
+      id: "mismatch",
+      agentId: "worker",
+      clientMessageId: "watch",
+      state: "pending",
+    }),
+  );
+  await expect(readPendingCompletionSubmissions(home)).rejects.toThrow(
+    "Completion watch identity mismatch",
+  );
 });
 
 test("legacy queue selects only old settled entries and protects unfinished recipients", async () => {
