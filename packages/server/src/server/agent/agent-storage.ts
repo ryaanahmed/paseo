@@ -155,6 +155,14 @@ export class AgentStorage {
   private readonly promptTimeByAgent = new Map<string, string>();
   private readonly promptTimes = new Map<string, string>();
   private loaded = false;
+  private inventoryComplete = true;
+
+  // Normal discovery can tolerate unreadable rows. Retention cannot treat one
+  // as evidence that its agent was deleted.
+  async hasCompleteInventory(): Promise<boolean> {
+    await this.load();
+    return this.inventoryComplete;
+  }
   private baseDir: string;
   private loadPromise: Promise<void> | null = null;
   private logger: Logger;
@@ -485,6 +493,7 @@ export class AgentStorage {
         this.loaded = true;
         return;
       }
+      this.inventoryComplete = false;
       this.logger.error({ err: error }, "Failed to load agents");
       this.loaded = true;
     }
@@ -517,6 +526,7 @@ export class AgentStorage {
             .filter((file) => file.isFile() && file.name.endsWith(".json"))
             .map((file) => path.join(projectDir, file.name));
         } catch {
+          this.inventoryComplete = false;
           return [];
         }
       }),
@@ -533,6 +543,7 @@ export class AgentStorage {
     for (const item of loaded) {
       if (!item) continue;
       const { record, filePath } = item;
+      if (this.cache.has(record.id)) this.inventoryComplete = false;
       this.cache.set(record.id, record);
       this.indexOwner(record);
       this.pathById.set(record.id, filePath);
@@ -546,6 +557,7 @@ export class AgentStorage {
       const parsed = JSON.parse(content);
       return parseStoredAgentRecord(parsed);
     } catch (error) {
+      this.inventoryComplete = false;
       this.logger.error({ err: error, filePath }, "Skipping invalid agent record");
       return null;
     }

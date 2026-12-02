@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import {
   AgentExecutionSchema,
   type AgentExecution,
   type AgentExecutionQuery,
 } from "@getpaseo/protocol/agent-execution";
+import { recordKey as key, selectExpiredExecutions } from "../agent-record-retention.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 
 type ExecutionUpdate = Pick<AgentExecution, "status"> &
@@ -16,6 +16,7 @@ const STARTUP_READ_BATCH_SIZE = 32;
 /** Execution evidence only. Keyed admission and project acceptance have separate owners. */
 export class AgentExecutionStore {
   private readonly records = new Map<string, AgentExecution>();
+  private readonly executionKeysByAgent = new Map<string, Set<string>>();
   private readonly submissions = new Map<string, string | null>();
   private initialized: Promise<void> | undefined;
   private mutation: Promise<void> = Promise.resolve();
@@ -45,7 +46,7 @@ export class AgentExecutionStore {
   async latest(agentId: string): Promise<AgentExecution | null> {
     await this.initialize();
     await this.mutation;
-    const records = [...this.records.values()].filter((record) => record.agentId === agentId);
+    const records = this.recordsForAgent(agentId);
     records.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
     const latest = records.at(-1);
     if (!latest || records.filter((record) => record.startedAt === latest.startedAt).length !== 1)
@@ -81,6 +82,43 @@ export class AgentExecutionStore {
       await this.write(record);
       this.records.set(id, record);
     });
+  }
+
+  private recordsForAgent(agentId: string): AgentExecution[] {
+    return Array.from(this.executionKeysByAgent.get(agentId) ?? [], (id) => this.records.get(id)!);
+  }
+
+  async expire(
+    cutoff: number,
+    protectedAgents: ReadonlySet<string>,
+    withInactiveAgent: (agentId: string, remove: () => Promise<void>) => Promise<void>,
+  ): Promise<number> {
+    await this.initialize();
+    await this.mutation;
+    const candidates = new Set<string>();
+    for (const record of selectExpiredExecutions(this.records.values(), cutoff)) {
+      if (!protectedAgents.has(record.agentId)) candidates.add(record.agentId);
+    }
+
+    let removed = 0;
+    for (const agentId of candidates) {
+      await withInactiveAgent(agentId, () =>
+        this.mutate(async () => {
+          const records = this.recordsForAgent(agentId);
+          for (const record of selectExpiredExecutions(records, cutoff)) {
+            const id = key(agentId, record.executionId);
+            await rm(path.join(this.directory, `${id}.json`), { force: true });
+            // Keyed submissions are retained, so their index is unchanged.
+            this.records.delete(id);
+            const keys = this.executionKeysByAgent.get(agentId)!;
+            keys.delete(id);
+            if (keys.size === 0) this.executionKeysByAgent.delete(agentId);
+            removed++;
+          }
+        }),
+      );
+    }
+    return removed;
   }
 
   private mutate(operation: () => Promise<void>): Promise<void> {
@@ -136,6 +174,9 @@ export class AgentExecutionStore {
   private index(record: AgentExecution): void {
     const executionKey = key(record.agentId, record.executionId);
     this.records.set(executionKey, record);
+    const keys = this.executionKeysByAgent.get(record.agentId) ?? new Set<string>();
+    keys.add(executionKey);
+    this.executionKeysByAgent.set(record.agentId, keys);
     if (!record.clientMessageId) return;
     const submissionKey = key(record.agentId, record.clientMessageId);
     const existing = this.submissions.get(submissionKey);
@@ -151,10 +192,4 @@ export class AgentExecutionStore {
       record,
     );
   }
-}
-
-function key(agentId: string, executionId: string): string {
-  return createHash("sha256")
-    .update(JSON.stringify([agentId, executionId]))
-    .digest("hex");
 }

@@ -3650,6 +3650,13 @@ export class AgentManager {
     await this.writeStoredMetadata(agentId, updates);
   }
 
+  async withColdAgentForRetention(agentId: string, operation: () => Promise<void>): Promise<void> {
+    // A resume or label change already in flight takes precedence over expiry.
+    await this.runLifecycleMutation(agentId, async () => {
+      if (!this.getAgent(agentId)) await operation();
+    });
+  }
+
   private async runLifecycleMutation<T>(agentId: string, mutation: () => Promise<T>): Promise<T> {
     // Parent cascade classifies a child inside the same lane used by open-tab
     // label writes, so a received ownership update cannot be overtaken.

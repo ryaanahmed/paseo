@@ -1,11 +1,13 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 
+import { hasAgentPreservationLabels } from "./agent-record-retention.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
 
 export interface WorkspaceAgentReference {
   workspaceId?: string | null;
   archivedAt?: string | null;
+  labels?: Record<string, string>;
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -35,7 +37,6 @@ function within(directory: string, root: string): boolean {
 
 function preservesWorkspaceState(workspace: PersistedWorkspaceRecord): boolean {
   return Boolean(
-    !workspace.background ||
     workspace.isPaseoOwnedWorktree ||
     workspace.worktreeManagerPluginId ||
     workspace.pinnedAt ||
@@ -76,6 +77,21 @@ async function canExpireWorkspace(input: {
   );
 }
 
+async function canExpireOrphanWorkspace(input: Parameters<typeof canExpireWorkspace>[0]) {
+  const { workspace, references, now } = input;
+  if (workspace.title || !oldEnough(workspace.updatedAt, DAY, now)) return false;
+  if (workspace.archivedAt && !oldEnough(workspace.archivedAt, DAY, now)) return false;
+  if (references.some((agent) => agent.labels && hasAgentPreservationLabels(agent.labels))) {
+    return false;
+  }
+
+  // An unreferenced orphan has no project or agent to reopen. For archived
+  // workers with a reference, also require proof that their checkout is gone.
+  if (references.length === 0) return true;
+  if (!workspace.background || !workspace.archivedAt) return false;
+  return canExpireWorkspace({ ...input, projectRoot: path.dirname(workspace.cwd) });
+}
+
 export async function selectExpiredBackgroundWorkspaces(input: {
   workspaces: readonly PersistedWorkspaceRecord[];
   projects: readonly PersistedProjectRecord[];
@@ -106,17 +122,19 @@ export async function selectExpiredBackgroundWorkspaces(input: {
   const selected: PersistedWorkspaceRecord[] = [];
   for (const workspace of input.workspaces) {
     if (preservesWorkspaceState(workspace) || children.has(workspace.workspaceId)) continue;
-    if (
-      await canExpireWorkspace({
-        workspace,
-        references: agents.get(workspace.workspaceId) ?? [],
-        projectRoot: projects.get(workspace.projectId)?.rootPath,
-        localRoot: input.localRoot,
-        now: input.now,
-        state,
-      })
-    )
-      selected.push(workspace);
+    const project = projects.get(workspace.projectId);
+    const candidate = {
+      workspace,
+      references: agents.get(workspace.workspaceId) ?? [],
+      projectRoot: project?.rootPath,
+      localRoot: input.localRoot,
+      now: input.now,
+      state,
+    };
+    const expires = project
+      ? workspace.background && (await canExpireWorkspace(candidate))
+      : await canExpireOrphanWorkspace(candidate);
+    if (expires) selected.push(workspace);
   }
   return selected;
 }

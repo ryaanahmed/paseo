@@ -51,6 +51,9 @@ test("retention keeps resumable, in-use, recoverable, and recent workspaces", as
       workspace("stale-unclaimed", { cwd: active }),
       workspace("managed", { isPaseoOwnedWorktree: true, archivedAt: old }),
       workspace("foreground", { background: false }),
+      workspace("orphan-removed", { projectId: "missing", archivedAt: old }),
+      workspace("orphan-present", { projectId: "missing", cwd: active, archivedAt: old }),
+      workspace("orphan-labelled-agent", { projectId: "missing", archivedAt: old }),
     ];
     const expired = await selectExpiredBackgroundWorkspaces({
       workspaces,
@@ -60,12 +63,16 @@ test("retention keeps resumable, in-use, recoverable, and recent workspaces", as
         { workspaceId: "unarchived-agent" },
         { workspaceId: "removed-and-archived", archivedAt: old },
         { workspaceId: "archived-resumable", archivedAt: old },
+        { workspaceId: "orphan-removed", archivedAt: old },
+        { workspaceId: "orphan-present", archivedAt: old },
+        { workspaceId: "orphan-labelled-agent", archivedAt: old, labels: { custom: "keep" } },
       ],
     });
     expect(expired.map((row) => row.workspaceId)).toEqual([
       "abandoned",
       "removed-and-archived",
       "stale-unclaimed",
+      "orphan-removed",
     ]);
     await expect(
       selectEmptyWorkerProjects({
@@ -88,4 +95,39 @@ test("retention keeps resumable, in-use, recoverable, and recent workspaces", as
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("orphaned workspaces expire only when free of agent references and preserved state", async () => {
+  const old = "2026-11-15T00:00:00Z";
+  const workspace = (
+    workspaceId: string,
+    overrides: Partial<Parameters<typeof createPersistedWorkspaceRecord>[0]> = {},
+  ) =>
+    createPersistedWorkspaceRecord({
+      workspaceId,
+      projectId: "gone",
+      kind: "directory",
+      cwd: "/gone",
+      displayName: workspaceId,
+      createdAt: old,
+      updatedAt: old,
+      archivedAt: old,
+      ...overrides,
+    });
+  const unused = workspace("orphan");
+  await expect(
+    selectExpiredBackgroundWorkspaces({
+      projects: [],
+      workspaces: [
+        unused,
+        workspace("live"),
+        workspace("recoverable"),
+        workspace("pinned", { pinnedAt: old }),
+        workspace("parent"),
+        workspace("child", { parentWorkspaceId: "parent", updatedAt: "2026-12-02T00:00:00Z" }),
+      ],
+      agents: [{ workspaceId: "live" }, { workspaceId: "recoverable", archivedAt: old }],
+      now: Date.parse("2026-12-02T01:00:00Z"),
+    }),
+  ).resolves.toEqual([unused]);
 });

@@ -1,5 +1,10 @@
 import { GobstopperContextManager } from "./agent/gobstopper-context.js";
 import { AgentExecutionStore } from "./agent/agent-execution-store.js";
+import {
+  AGENT_RECORD_RETENTION_MS,
+  canExpireAgent,
+  readLegacyQueue,
+} from "./agent-record-retention.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { sendPromptToAgent, unarchiveAgentState } from "./agent/agent-prompt.js";
@@ -1081,6 +1086,7 @@ export async function createPaseoDaemon(
   });
   const retentionRegistry = workspaceRegistry;
   async function expireBackgroundWorkspaces() {
+    if (!(await agentStorage.hasCompleteInventory())) return;
     const now = Date.now();
     const [workspaces, projects, storedAgents] = await Promise.all([
       retentionRegistry.listAll(),
@@ -1113,17 +1119,37 @@ export async function createPaseoDaemon(
             .some((script) => script.lifecycle === "running"),
       );
       await workspaceArchiveOperations.withIdleLanes(available, async (idle) => {
-        // Persist the legacy project's provenance before removing its last
-        // workspace, so a failed project write can be resumed on the next sweep.
-        const expiring = new Set(idle);
-        const empty = await selectEmptyWorkerProjects({
-          projects,
-          originalWorkspaces: workspaces,
-          remainingWorkspaces: workspaces.filter((workspace) => !expiring.has(workspace)),
-          now,
-        });
-        await projectRegistry.markWorkerOnly(empty);
-        await retentionRegistry.removeExpired(idle);
+        const releaseRegistrations: (() => void)[] = [];
+        try {
+          const reserved = idle.filter(({ workspaceId }) => {
+            const release = agentManager.beginSettledWorkerWorkspaceArchive(workspaceId);
+            if (!release) return false;
+            releaseRegistrations.push(release);
+            return true;
+          });
+          // A registration may have finished before the reservation was acquired.
+          const latestAgents = await agentStorage.listAll();
+          const newlyOccupied = new Set(
+            [
+              ...latestAgents.filter((agent) => !scannedAgents.has(agent)),
+              ...agentManager.listAgents({ includeInternal: true }),
+            ].map((agent) => agent.workspaceId),
+          );
+          const removable = reserved.filter(({ workspaceId }) => !newlyOccupied.has(workspaceId));
+          // Persist the legacy project's provenance before removing its last
+          // workspace, so a failed project write can be resumed on the next sweep.
+          const expiring = new Set(removable);
+          const empty = await selectEmptyWorkerProjects({
+            projects,
+            originalWorkspaces: workspaces,
+            remainingWorkspaces: workspaces.filter((workspace) => !expiring.has(workspace)),
+            now,
+          });
+          await projectRegistry.markWorkerOnly(empty);
+          await retentionRegistry.removeExpired(removable);
+        } finally {
+          for (const release of releaseRegistrations) release();
+        }
       });
       const empty = await selectEmptyWorkerProjects({
         projects: await projectRegistry.list(),
@@ -1135,14 +1161,52 @@ export async function createPaseoDaemon(
     });
   }
 
+  async function expireAgentRecords() {
+    if (!(await agentStorage.hasCompleteInventory())) return;
+    const cutoff = Date.now() - AGENT_RECORD_RETENTION_MS;
+    const queueDirectory = path.join(config.paseoHome, "runtime", "agent-message-queue");
+    const queue = await readLegacyQueue(queueDirectory, cutoff);
+
+    async function withInactiveAgent(agentId: string, remove: () => Promise<void>) {
+      await agentManager.withColdAgentForRetention(agentId, async () => {
+        const agent = (await agentStorage.get(agentId)) ?? null;
+        if (!canExpireAgent(agent, cutoff)) return;
+        const workspace = agent?.workspaceId
+          ? await retentionRegistry.get(agent.workspaceId)
+          : null;
+        if (workspace?.pinnedAt || workspace?.labels?.length) return;
+        await remove();
+      });
+    }
+
+    const executions = await executionStore.expire(
+      cutoff,
+      queue.protectedAgents,
+      withInactiveAgent,
+    );
+    let messages = 0;
+    for (const message of queue.settled) {
+      await withInactiveAgent(message.agentId, async () => {
+        await rm(path.join(queueDirectory, message.name), { force: true });
+        messages++;
+      });
+    }
+    if (executions || messages) logger.info({ executions, messages }, "Expired agent records");
+  }
+
   let retentionTimer: ReturnType<typeof setInterval> | undefined;
   let retentionRun: Promise<void> | undefined;
   function runWorkspaceRetention() {
-    retentionRun ??= expireBackgroundWorkspaces()
-      .catch((err) => logger.warn({ err }, "Failed to expire background workspace records"))
-      .finally(() => {
-        retentionRun = undefined;
-      });
+    retentionRun ??= (async () => {
+      await expireAgentRecords().catch((err) =>
+        logger.warn({ err }, "Failed to expire agent records"),
+      );
+      await expireBackgroundWorkspaces().catch((err) =>
+        logger.warn({ err }, "Failed to expire background workspace records"),
+      );
+    })().finally(() => {
+      retentionRun = undefined;
+    });
     return retentionRun;
   }
   await runWorkspaceRetention();
