@@ -81,6 +81,7 @@ export interface WorkspaceDirectoryDeps {
     isPublicationDeferred?(workspaceId: string): boolean;
   };
   getArchivingAt(workspaceId: string): string | null;
+  isWorkspaceDirectoryPresent?(cwd: string): Promise<boolean>;
   listAgentPayloads(workspaceIds?: Iterable<string>): Promise<AgentSnapshotPayload[]>;
   workspaceLastUserMessageTimes(
     workspaceIds?: Iterable<string>,
@@ -212,6 +213,27 @@ function matchesWorkspaceFilterFields(input: {
   }
 
   return true;
+}
+
+function backgroundOnlyProjectIds(
+  workspaces: readonly PersistedWorkspaceRecord[],
+  projects: readonly PersistedProjectRecord[],
+): Set<string> {
+  const backgroundOnly = new Set(
+    projects.filter((project) => project.workerOnly).map((project) => project.projectId),
+  );
+  for (const workspace of workspaces) {
+    if (workspace.background) backgroundOnly.add(workspace.projectId);
+  }
+  for (const workspace of workspaces) {
+    if (!workspace.background) backgroundOnly.delete(workspace.projectId);
+  }
+  for (const project of projects) {
+    if (project.workerOnly === false || project.customName || project.customIconRevision) {
+      backgroundOnly.delete(project.projectId);
+    }
+  }
+  return backgroundOnly;
 }
 
 export class WorkspaceDirectory {
@@ -644,29 +666,43 @@ export class WorkspaceDirectory {
     );
   }
 
+  async listDiscoveryProjects(projectId?: string): Promise<PersistedProjectRecord[]> {
+    const [workspaces, projects] = await Promise.all([
+      this.deps.workspaceRegistry.listAll(),
+      this.deps.projectRegistry.list(),
+    ]);
+    const backgroundOnly = backgroundOnlyProjectIds(workspaces, projects);
+    const candidates = projects.filter(
+      (project) => !project.archivedAt && (!projectId || project.projectId === projectId),
+    );
+    const hiddenProjects = new Set(
+      candidates
+        .filter((project) => backgroundOnly.has(project.projectId))
+        .map((project) => project.projectId),
+    );
+    // The stock app joins workspace entries to the project snapshot. Keep the
+    // parent of each listed background workspace so Show Background still works.
+    for (const workspace of workspaces) {
+      if (
+        workspace.archivedAt ||
+        !hiddenProjects.has(workspace.projectId) ||
+        this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
+      )
+        continue;
+      if (await this.matchesFetchAvailability(workspace, undefined)) {
+        hiddenProjects.delete(workspace.projectId);
+      }
+    }
+    return candidates.filter((project) => !hiddenProjects.has(project.projectId));
+  }
+
   private emptyProjectsFromRecords(
     persistedWorkspaces: PersistedWorkspaceRecord[],
     allWorkspaces: PersistedWorkspaceRecord[],
     persistedProjects: PersistedProjectRecord[],
     options?: { includeBackground?: boolean },
   ): WorkspaceProjectDescriptor[] {
-    // A project that has only ever held background workspaces, archived ones
-    // included, was created for a hidden agent. It is hidden with them rather
-    // than drawn as an empty project.
-    const backgroundOnlyProjectIds = new Set<string>();
-    if (options?.includeBackground !== true) {
-      const projectIdsWithForegroundWorkspace = new Set<string>();
-      for (const workspace of allWorkspaces) {
-        if (workspace.background) {
-          backgroundOnlyProjectIds.add(workspace.projectId);
-        } else {
-          projectIdsWithForegroundWorkspace.add(workspace.projectId);
-        }
-      }
-      for (const projectId of projectIdsWithForegroundWorkspace) {
-        backgroundOnlyProjectIds.delete(projectId);
-      }
-    }
+    const backgroundOnly = backgroundOnlyProjectIds(allWorkspaces, persistedProjects);
 
     // A project whose only workspaces are hidden reads as empty to that caller.
     const projectIdsWithActiveWorkspaces = new Set(
@@ -684,7 +720,7 @@ export class WorkspaceDirectory {
         (project) =>
           !project.archivedAt &&
           !projectIdsWithActiveWorkspaces.has(project.projectId) &&
-          !backgroundOnlyProjectIds.has(project.projectId),
+          !backgroundOnly.has(project.projectId),
       )
       .map((project) => ({
         projectId: project.projectId,
@@ -755,15 +791,38 @@ export class WorkspaceDirectory {
     });
   }
 
+  async matchesFetchAvailability(
+    workspace: { background?: boolean; cwd: string },
+    filter: FetchWorkspacesRequestFilter | undefined,
+  ): Promise<boolean> {
+    if (!workspace.background || filter?.query?.trim() || filter?.projectId?.trim()) return true;
+    return (await this.deps.isWorkspaceDirectoryPresent?.(workspace.cwd)) ?? true;
+  }
+
   private async listCandidateDescriptors(input: {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
     filter: FetchWorkspacesRequestFilter | undefined;
   }): Promise<WorkspaceDescriptorPayload[]> {
     const { activeRecords, persistedProjects, filter } = input;
-    const candidateRecords = activeRecords.filter((workspace) =>
+    const matching = activeRecords.filter((workspace) =>
       this.matchesRecordFilter({ workspace, filter }),
     );
+    const availability = new Map<string, Promise<boolean>>();
+    const candidateRecords: PersistedWorkspaceRecord[] = [];
+    for (const workspace of matching) {
+      // Several retained records can point at the same reused worker directory.
+      // Resolve it once per page and before building provider or Git descriptors.
+      if (workspace.background) {
+        let available = availability.get(workspace.cwd);
+        if (!available) {
+          available = this.matchesFetchAvailability(workspace, filter);
+          availability.set(workspace.cwd, available);
+        }
+        if (!(await available)) continue;
+      }
+      candidateRecords.push(workspace);
+    }
     if (candidateRecords.length === 0) {
       return [];
     }

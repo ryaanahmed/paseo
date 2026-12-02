@@ -634,9 +634,11 @@ describe("WorkspaceDirectory empty projects", () => {
   function makeDirectory(input: {
     projects: PersistedProjectRecord[];
     workspaces: PersistedWorkspaceRecord[];
+    isWorkspaceDirectoryPresent?: (cwd: string) => Promise<boolean>;
   }): WorkspaceDirectory {
     return new WorkspaceDirectory({
       getArchivingAt: () => null,
+      isWorkspaceDirectoryPresent: input.isWorkspaceDirectoryPresent,
       logger: createTestLogger(),
       projectRegistry: { list: async () => input.projects },
       workspaceRegistry: {
@@ -768,6 +770,41 @@ describe("WorkspaceDirectory empty projects", () => {
     });
     expect(shown.entries.map((entry) => entry.id)).toEqual(["ws-internal"]);
     expect(shown.emptyProjects).toEqual([]);
+    expect((await directory.listDiscoveryProjects()).map(({ projectId }) => projectId)).toEqual([
+      "hidden-only",
+    ]);
+  });
+
+  test("unscoped inclusive fetch skips missing background directories but exact lookup succeeds", async () => {
+    const directory = makeDirectory({
+      projects: [project({ projectId: "hidden" })],
+      workspaces: [
+        createPersistedWorkspaceRecord({
+          workspaceId: "wks_missing",
+          projectId: "hidden",
+          cwd: "/workspace/gone",
+          kind: "directory",
+          displayName: "helper",
+          createdAt: NOW,
+          updatedAt: NOW,
+          background: true,
+        }),
+      ],
+      isWorkspaceDirectoryPresent: async () => false,
+    });
+    const request = { type: "fetch_workspaces_request", requestId: "r" } as const;
+    const snapshot = await directory.listFetchEntries({
+      ...request,
+      filter: { includeBackground: true },
+    });
+    expect(snapshot.entries).toEqual([]);
+    expect(snapshot.emptyProjects).toEqual([]);
+
+    const lookup = await directory.listFetchEntries({
+      ...request,
+      filter: { query: "wks_missing", includeBackground: true },
+    });
+    expect(lookup.entries.map(({ id }) => id)).toEqual(["wks_missing"]);
   });
 
   test("reports a project as empty by its workspace history, archived ones included", async () => {
@@ -785,6 +822,7 @@ describe("WorkspaceDirectory empty projects", () => {
     const directory = makeDirectory({
       projects: [
         project({ projectId: "never-used" }),
+        project({ projectId: "worker-only-empty", workerOnly: true }),
         project({ projectId: "archived-background" }),
         project({ projectId: "archived-foreground" }),
         project({ projectId: "archived-mixed" }),
@@ -796,6 +834,12 @@ describe("WorkspaceDirectory empty projects", () => {
         record("ws-mixed-fg", "archived-mixed", false),
       ],
     });
+
+    expect((await directory.listDiscoveryProjects()).map((p) => p.projectId)).toEqual([
+      "never-used",
+      "archived-foreground",
+      "archived-mixed",
+    ]);
 
     const listed = await directory.listFetchEntries({
       type: "fetch_workspaces_request",
@@ -811,9 +855,18 @@ describe("WorkspaceDirectory empty projects", () => {
       "archived-foreground",
       "archived-mixed",
     ]);
-    expect(
-      (await directory.listEmptyProjects({ includeBackground: true })).map((p) => p.projectId),
-    ).toContain("archived-background");
+    // The app asks for background workspaces on every fetch, so the same
+    // answer has to hold there.
+    const withBackground = await directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "r2",
+      filter: { includeBackground: true },
+    });
+    expect(withBackground.emptyProjects.map((p) => p.projectId)).toEqual([
+      "never-used",
+      "archived-foreground",
+      "archived-mixed",
+    ]);
   });
 
   test("pre-filters active persisted records before building descriptors on single-id, projectId, and default listings", async () => {

@@ -1440,6 +1440,7 @@ export class Session {
     });
     this.workspaceDirectory = new WorkspaceDirectory({
       getArchivingAt: (workspaceId) => this.workspaceArchiveOperations.getArchivingAt(workspaceId),
+      isWorkspaceDirectoryPresent: (cwd) => this.filesystem.isDirectory(cwd).catch(() => false),
       logger: this.sessionLogger,
       projectRegistry: this.projectRegistry,
       workspaceRegistry: this.workspaceRegistry,
@@ -1715,14 +1716,24 @@ export class Session {
 
   private async publishProjectUpdate(update: ProjectUpdate): Promise<void> {
     if (!this.wantsEvent("project.update")) return;
+    const visible =
+      update.kind === "upsert" &&
+      (await this.workspaceDirectory.listDiscoveryProjects(update.project.projectId)).length > 0;
     const projectedPayload =
-      update.kind === "upsert"
+      update.kind === "remove"
+        ? update
+        : {
+            kind: "remove" as const,
+            projectId: update.project.projectId,
+          };
+    const visiblePayload =
+      update.kind === "upsert" && visible
         ? { kind: "upsert" as const, project: await this.buildProjectDescriptor(update.project) }
-        : update;
+        : projectedPayload;
     if (!this.wantsEvent("project.update")) return;
     const message: SessionOutboundMessage = {
       type: "project.update",
-      payload: this.directorySync.sequenceProjectUpdate(projectedPayload, true),
+      payload: this.directorySync.sequenceProjectUpdate(visiblePayload, true),
     };
     this.emit(message);
   }
@@ -2084,6 +2095,10 @@ export class Session {
       }
       if (this.isCleanedUp) {
         return;
+      }
+      if (mutation.workspace?.background && this.wantsEvent("project.update")) {
+        const project = await this.projectRegistry.get(mutation.workspace.projectId);
+        if (project) await this.emitProjectUpdate({ kind: "upsert", project });
       }
       await this.agentUpdates.flushPendingUpdates();
       await this.emitWorkspaceUpdatesForWorkspaceIds(
@@ -7293,7 +7308,12 @@ export class Session {
       }
       const workspace = descriptorsByWorkspaceId.get(workspaceId);
       const filteredWorkspace =
-        workspace && this.matchesWorkspaceFilter({ workspace, filter: subscription.filter })
+        workspace &&
+        this.matchesWorkspaceFilter({ workspace, filter: subscription.filter }) &&
+        (await this.workspaceDirectory.matchesFetchAvailability(
+          { background: workspace.background, cwd: workspace.workspaceDirectory },
+          subscription.filter,
+        ))
           ? workspace
           : null;
       const nextWorkspace = this.applyOptimisticWorkspaceStatus(
@@ -7686,9 +7706,9 @@ export class Session {
   ): Promise<void> {
     try {
       const projects = await Promise.all(
-        (await this.projectRegistry.list())
-          .filter((project) => !project.archivedAt)
-          .map((project) => this.buildProjectDescriptor(project)),
+        (await this.workspaceDirectory.listDiscoveryProjects()).map((project) =>
+          this.buildProjectDescriptor(project),
+        ),
       );
       const synchronized = request.sync
         ? this.directorySync.synchronizeProjects(projects, request.sync)
