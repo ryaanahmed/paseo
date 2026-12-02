@@ -21,7 +21,7 @@ const UntrustedWorkspaceSourceSchema = z.object({
   headRepository: z.string(),
 });
 
-const PersistedProjectRecordSchema = z.object({
+export const PersistedProjectRecordSchema = z.object({
   projectId: z.string(),
   rootPath: z.string(),
   kind: z.enum(["git", "non_git"]),
@@ -45,12 +45,13 @@ const PersistedProjectRecordSchema = z.object({
     .nullable()
     .optional()
     .transform((value) => value ?? null),
+  workerOnly: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   archivedAt: z.string().nullable(),
 });
 
-const PersistedWorkspaceRecordSchema = z.object({
+export const PersistedWorkspaceRecordSchema = z.object({
   parentWorkspaceId: z.string().optional(),
   workspaceId: z.string(),
   projectId: z.string(),
@@ -151,6 +152,7 @@ export interface ProjectRegistry {
     displayName: string;
     projectKey?: string;
     timestamp: string;
+    workerOnly?: boolean;
   }): Promise<PersistedProjectRecord>;
   upsert(record: PersistedProjectRecord): Promise<void>;
   update(
@@ -205,6 +207,27 @@ export interface WorkspaceRegistry {
   ): () => void;
   /** Runs while a deferred workspace unarchive is still hidden so sessions can flush dependent agent updates first. */
   subscribeBeforePublish?(listener: (workspaceId: string) => void | Promise<void>): () => void;
+}
+
+// Daemon sessions share these registries. Hold placement across both writes so
+// retention cannot remove a project between selection and workspace creation.
+const placementQueues = new WeakMap<ProjectRegistry, Promise<void>>();
+
+export async function withProjectPlacement<T>(
+  projects: ProjectRegistry,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = placementQueues.get(projects);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  placementQueues.set(projects, pending);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    if (placementQueues.get(projects) === pending) placementQueues.delete(projects);
+    release();
+  }
 }
 
 type RegistryRecord = PersistedProjectRecord | PersistedWorkspaceRecord;
@@ -305,6 +328,19 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       if (!existing) return null;
       records.delete(id);
       return existing;
+    });
+  }
+
+  protected async removeUnchanged(candidates: readonly TRecord[]): Promise<TRecord[]> {
+    return this.mutateCache((records) => {
+      const removed: TRecord[] = [];
+      for (const candidate of candidates) {
+        const id = this.getId(candidate);
+        if (records.get(id) !== candidate) continue;
+        records.delete(id);
+        removed.push(candidate);
+      }
+      return removed;
     });
   }
 
@@ -446,6 +482,7 @@ export class FileBackedProjectRegistry
     displayName: string;
     projectKey?: string;
     timestamp: string;
+    workerOnly?: boolean;
   }): Promise<PersistedProjectRecord> {
     const previous = this.allocationQueue;
     let release!: () => void;
@@ -462,11 +499,17 @@ export class FileBackedProjectRegistry
             left.projectId.localeCompare(right.projectId),
         )[0];
       if (active) {
-        if (active.kind === input.kind && active.projectKey === (input.projectKey ?? null))
+        const workerOnly = input.workerOnly === false ? false : active.workerOnly;
+        if (
+          active.kind === input.kind &&
+          active.projectKey === (input.projectKey ?? null) &&
+          active.workerOnly === workerOnly
+        )
           return active;
         const refreshed = {
           ...active,
           kind: input.kind,
+          workerOnly,
           projectKey: input.projectKey ?? null,
           updatedAt: input.timestamp,
         };
@@ -482,6 +525,7 @@ export class FileBackedProjectRegistry
           rootPath: input.rootPath,
           kind: input.kind,
           displayName: input.displayName,
+          ...(input.workerOnly === undefined ? {} : { workerOnly: input.workerOnly }),
           projectKey: input.projectKey ?? null,
           createdAt: input.timestamp,
           updatedAt: input.timestamp,
@@ -530,6 +574,24 @@ export class FileBackedProjectRegistry
     const project = await this.removeIfPresent(projectId);
     if (!project) return;
     await this.notifyMutation({ kind: "remove", projectId, project: null });
+  }
+
+  async markWorkerOnly(projects: readonly PersistedProjectRecord[]): Promise<void> {
+    await this.mutateMany((records) => {
+      const changed = [];
+      for (const project of projects) {
+        if (project.workerOnly === undefined && records.get(project.projectId) === project) {
+          changed.push({ ...project, workerOnly: true });
+        }
+      }
+      return changed;
+    });
+  }
+
+  async removeExpired(projects: readonly PersistedProjectRecord[]): Promise<void> {
+    for (const project of await this.removeUnchanged(projects)) {
+      await this.notifyMutation({ kind: "remove", projectId: project.projectId, project: null });
+    }
   }
 
   private async notifyMutation(mutation: {
@@ -834,6 +896,15 @@ export class FileBackedWorkspaceRegistry
     }
   }
 
+  async removeExpired(workspaces: readonly PersistedWorkspaceRecord[]): Promise<void> {
+    const removed = await this.removeUnchanged(
+      workspaces.filter((workspace) => !this.isBroadcastDeferred(workspace.workspaceId)),
+    );
+    for (const workspace of removed) {
+      await this.notifyMutation({ kind: "remove", workspaceId: workspace.workspaceId, workspace });
+    }
+  }
+
   async commitWorkspaceLabelMutation<TResult>(input: {
     stage: (records: ReadonlyMap<string, PersistedWorkspaceRecord>) => {
       updates: readonly PersistedWorkspaceRecord[];
@@ -910,6 +981,7 @@ export function createPersistedProjectRecord(input: {
   rootPath: string;
   kind: PersistedProjectKind;
   displayName: string;
+  workerOnly?: boolean;
   customName?: string | null;
   projectKey?: string | null;
   customIconRevision?: string | null;

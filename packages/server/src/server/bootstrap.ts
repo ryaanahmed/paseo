@@ -118,11 +118,16 @@ import {
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
 import { PROVIDER_BACKGROUND_REFRESH_INTERVAL_MS } from "./agent/provider-refresh-schedule.js";
+import {
+  selectEmptyWorkerProjects,
+  selectExpiredBackgroundWorkspaces,
+} from "./background-workspace-retention.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
 import {
   FileBackedProjectRegistry,
   FileBackedWorkspaceRegistry,
+  withProjectPlacement,
   type WorkspaceArchiveContext,
 } from "./workspace-registry.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
@@ -1074,6 +1079,74 @@ export async function createPaseoDaemon(
     workspaceGitService,
     logger,
   });
+  const retentionRegistry = workspaceRegistry;
+  async function expireBackgroundWorkspaces() {
+    const now = Date.now();
+    const [workspaces, projects, storedAgents] = await Promise.all([
+      retentionRegistry.listAll(),
+      projectRegistry.list(),
+      agentStorage.listAll(),
+    ]);
+    const candidates = await selectExpiredBackgroundWorkspaces({
+      workspaces,
+      projects,
+      agents: storedAgents,
+      now,
+    });
+    await withProjectPlacement(projectRegistry, async () => {
+      const currentAgents = await agentStorage.listAll();
+      const scannedAgents = new Set(storedAgents);
+      const retained = new Set(
+        [
+          ...currentAgents.filter((agent) => !scannedAgents.has(agent)),
+          ...agentManager.listAgents({ includeInternal: true }),
+        ].map((agent) => agent.workspaceId),
+      );
+      const terminalDirectories = new Set(terminalManager.listDirectories());
+      const available = candidates.filter(
+        (workspace) =>
+          !retained.has(workspace.workspaceId) &&
+          !terminalDirectories.has(workspace.cwd) &&
+          !workspaceSetupRuntime.isRunning(workspace.workspaceId) &&
+          !scriptRuntimeStore
+            .listForWorkspace(workspace.workspaceId)
+            .some((script) => script.lifecycle === "running"),
+      );
+      await workspaceArchiveOperations.withIdleLanes(available, async (idle) => {
+        // Persist the legacy project's provenance before removing its last
+        // workspace, so a failed project write can be resumed on the next sweep.
+        const expiring = new Set(idle);
+        const empty = await selectEmptyWorkerProjects({
+          projects,
+          originalWorkspaces: workspaces,
+          remainingWorkspaces: workspaces.filter((workspace) => !expiring.has(workspace)),
+          now,
+        });
+        await projectRegistry.markWorkerOnly(empty);
+        await retentionRegistry.removeExpired(idle);
+      });
+      const empty = await selectEmptyWorkerProjects({
+        projects: await projectRegistry.list(),
+        originalWorkspaces: workspaces,
+        remainingWorkspaces: await retentionRegistry.listAll(),
+        now,
+      });
+      await projectRegistry.removeExpired(empty);
+    });
+  }
+
+  let retentionTimer: ReturnType<typeof setInterval> | undefined;
+  let retentionRun: Promise<void> | undefined;
+  function runWorkspaceRetention() {
+    retentionRun ??= expireBackgroundWorkspaces()
+      .catch((err) => logger.warn({ err }, "Failed to expire background workspace records"))
+      .finally(() => {
+        retentionRun = undefined;
+      });
+    return retentionRun;
+  }
+  await runWorkspaceRetention();
+
   await workspaceLabelService.initialize();
   logger.info({ elapsed: elapsed() }, "Workspace registries bootstrapped");
   const teardownArchivedWorkspaceRuntime = (workspaceId: string): void => {
@@ -1792,6 +1865,8 @@ export async function createPaseoDaemon(
   logger.info({ elapsed: elapsed() }, "Bootstrap complete, ready to start listening");
 
   const start = async () => {
+    retentionTimer = setInterval(() => void runWorkspaceRetention(), 60 * 60 * 1000);
+    retentionTimer.unref();
     let mainStarted = false;
     try {
       let machineKindTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -2041,6 +2116,8 @@ export async function createPaseoDaemon(
       speechService.start();
       scriptHealthMonitor.start();
     } catch (error) {
+      clearInterval(retentionTimer);
+      await retentionRun;
       localCredential = null;
       await deleteLocalCredential(config.paseoHome);
       unsubscribePluginProviders();
@@ -2060,6 +2137,8 @@ export async function createPaseoDaemon(
   };
 
   const stop = async (options?: { keepTerminals?: boolean }) => {
+    clearInterval(retentionTimer);
+    await retentionRun;
     const keepTerminals = options?.keepTerminals === true;
     let terminalShutdownError: unknown = null;
     localCredential = null;

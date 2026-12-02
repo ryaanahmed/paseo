@@ -1453,3 +1453,61 @@ describe("checkout approval state on open and unarchive", () => {
     expect(publishedIds).toEqual([record.workspaceId]);
   });
 });
+
+test("background directory placement prefers the main checkout, then a matching remote", async () => {
+  const repository = path.join(tmpDir, "repository");
+  const clone = path.join(tmpDir, "clone");
+  const worktree = path.join(tmpDir, "worker-worktree");
+  for (const directory of [repository, clone, worktree]) mkdirSync(directory);
+  const service = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
+    workspaceRegistry,
+    projectRegistry,
+    workspaceGitService: createNoopWorkspaceGitService({
+      getCheckout: async (cwd) => ({
+        cwd,
+        isGit: true,
+        currentBranch: "main",
+        remoteUrl: "git@github.com:example/repository.git",
+        mainRepoRoot: cwd === worktree ? repository : null,
+        worktreeRoot: cwd,
+        isPaseoOwnedWorktree: false,
+      }),
+    }),
+    isDirectory,
+    logger,
+  });
+  const remoteProject = await service.findOrCreateProjectForDirectory(clone);
+  const remoteWorker = await service.createWorkspaceForDirectory(worktree, null, undefined, {
+    background: true,
+  });
+  expect(remoteWorker).toMatchObject({ cwd: worktree, projectId: remoteProject.projectId });
+  expect(await projectRegistry.list()).toHaveLength(1);
+
+  const rootProject = await service.findOrCreateProjectForDirectory(repository);
+  const rootWorker = await service.createWorkspaceForDirectory(worktree, null, undefined, {
+    background: true,
+  });
+  expect(rootWorker.projectId).toBe(rootProject.projectId);
+  expect(await projectRegistry.list()).toHaveLength(2);
+
+  const foreground = await service.createWorkspaceForDirectory(worktree);
+  expect(await projectRegistry.get(foreground.projectId)).toMatchObject({ rootPath: worktree });
+  expect(foreground.projectId).not.toBe(rootProject.projectId);
+});
+
+test("concurrent first workers allocate one hidden project that can be opened explicitly", async () => {
+  const repository = path.join(tmpDir, "repository");
+  mkdirSync(repository);
+  gitRoots.add(repository);
+  const [left, right] = await Promise.all([
+    provisioning.createWorkspaceForDirectory(repository, null, undefined, { background: true }),
+    provisioning.createWorkspaceForDirectory(repository, null, undefined, { background: true }),
+  ]);
+  expect(left.projectId).toBe(right.projectId);
+  expect(await projectRegistry.list()).toMatchObject([{ workerOnly: true }]);
+  expect(await provisioning.findOrCreateProjectForDirectory(repository)).toMatchObject({
+    projectId: left.projectId,
+    workerOnly: false,
+  });
+});

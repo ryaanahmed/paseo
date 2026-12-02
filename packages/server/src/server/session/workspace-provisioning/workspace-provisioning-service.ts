@@ -12,6 +12,7 @@ import {
 } from "../../workspace-registry-model.js";
 import {
   createPersistedWorkspaceRecord,
+  withProjectPlacement,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
@@ -211,20 +212,71 @@ export function createWorkspaceProvisioningService(deps: {
   async function findOrCreateProjectForDirectory(cwd: string): Promise<PersistedProjectRecord> {
     const rootPath = resolve(cwd);
     const checkout = await workspaceGitService.getCheckout(rootPath);
-    const timestamp = new Date().toISOString();
+    return withProjectPlacement(projectRegistry, () => allocateProject(rootPath, checkout));
+  }
+
+  function allocateProject(
+    rootPath: string,
+    checkout: ProjectCheckoutLitePayload,
+    workerOnly = false,
+  ): Promise<PersistedProjectRecord> {
     return projectRegistry.getOrCreateActiveByRoot({
       rootPath,
       kind: checkout.isGit ? "git" : "non_git",
       displayName: basename(rootPath) || rootPath,
-      projectKey: deriveProjectKey({
-        rootPath,
-        remoteUrl: checkout.remoteUrl,
-        worktreeRoot: checkout.worktreeRoot,
-        mainRepoRoot: checkout.mainRepoRoot,
-        serverId,
-      }),
-      timestamp,
+      projectKey: projectKeyForRoot(rootPath, checkout),
+      timestamp: new Date().toISOString(),
+      workerOnly,
     });
+  }
+
+  function projectKeyForRoot(rootPath: string, checkout: ProjectCheckoutLitePayload): string {
+    return deriveProjectKey({
+      rootPath,
+      remoteUrl: checkout.remoteUrl,
+      worktreeRoot: checkout.worktreeRoot,
+      mainRepoRoot: checkout.mainRepoRoot,
+      serverId,
+    });
+  }
+
+  async function findOrCreateWorkerProject(
+    cwd: string,
+    checkout: ProjectCheckoutLitePayload,
+  ): Promise<PersistedProjectRecord> {
+    if (!checkout.isGit) return allocateProject(cwd, checkout, true);
+
+    const repositoryRoot = checkout.mainRepoRoot ?? checkout.worktreeRoot ?? cwd;
+    const repositoryKey = projectKeyForRoot(checkout.worktreeRoot ?? cwd, checkout);
+    const projects = (await projectRegistry.list()).filter(
+      (project) => project.kind === "git" && !project.archivedAt,
+    );
+    const matchesRepositoryRoot = createRealpathAwarePathMatcher(repositoryRoot);
+    const matches = projects
+      .filter(
+        (project) =>
+          matchesRepositoryRoot(project.rootPath) || project.projectKey === repositoryKey,
+      )
+      .sort(
+        (left, right) =>
+          Number(matchesRepositoryRoot(right.rootPath)) -
+            Number(matchesRepositoryRoot(left.rootPath)) ||
+          Number(Boolean(left.workerOnly)) - Number(Boolean(right.workerOnly)) ||
+          Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
+          left.projectId.localeCompare(right.projectId),
+      );
+
+    // A removed clone may still have a project record for archived history.
+    for (const project of matches) {
+      if (await deps.isDirectory(project.rootPath)) return project;
+    }
+
+    // A repository opened only by workers gets one project rooted at its main
+    // checkout. Concurrent allocations at that root share the registry's lock.
+    const rootPath = (await deps.isDirectory(repositoryRoot))
+      ? repositoryRoot
+      : (checkout.worktreeRoot ?? cwd);
+    return allocateProject(rootPath, await workspaceGitService.getCheckout(rootPath), true);
   }
 
   async function requireActiveProject(projectId: string): Promise<PersistedProjectRecord> {
@@ -251,6 +303,19 @@ export function createWorkspaceProvisioningService(deps: {
     };
   }
 
+  async function resolveDirectoryProject(
+    cwd: string,
+    checkout: ProjectCheckoutLitePayload,
+    background: boolean,
+    projectId?: string,
+  ): Promise<PersistedProjectRecord> {
+    if (projectId) {
+      return refreshProjectKind(await requireActiveProject(projectId), cwd, checkout, background);
+    }
+    if (background) return findOrCreateWorkerProject(cwd, checkout);
+    return allocateProject(cwd, checkout);
+  }
+
   async function createWorkspaceForDirectory(
     cwd: string,
     title?: string | null,
@@ -265,40 +330,44 @@ export function createWorkspaceProvisioningService(deps: {
   ): Promise<PersistedWorkspaceRecord> {
     const normalizedCwd = resolve(cwd);
     const checkout = await workspaceGitService.getCheckout(normalizedCwd);
-    const project = projectId
-      ? await refreshProjectKind(await requireActiveProject(projectId), normalizedCwd, checkout)
-      : // COMPAT(workspaceCreateMissingProjectId): added in v0.1.107, remove after 2027-01-15.
-        await findOrCreateProjectForDirectory(normalizedCwd);
-    const create = async () => {
-      const baseMetadata =
-        checkout.isGit && checkout.isPaseoOwnedWorktree
-          ? await readPaseoWorktreeMetadata(checkout.worktreeRoot ?? normalizedCwd)
-          : null;
-      const checkoutRoot = checkout.worktreeRoot ?? normalizedCwd;
-      const { untrustedSource: inheritedUntrustedSource } = await resolveCheckoutUntrustedSource(
-        checkoutRoot,
-        baseMetadata?.untrustedSource,
-      );
-      const timestamp = new Date().toISOString();
-      const workspace = createPersistedWorkspaceRecord({
-        workspaceId: context?.workspaceId ?? generateWorkspaceId(),
-        projectId: project.projectId,
-        ...initialWorkspacePlacement({ source: "checkout", cwd: normalizedCwd, checkout }),
-        baseBranch: baseMetadata?.baseRef ?? baseMetadata?.baseRefName ?? null,
-        worktreeManagerPluginId: baseMetadata?.worktreeManagerPluginId ?? null,
-        title: title?.trim() || null,
-        metadata: context?.metadata,
-        ...(inheritedUntrustedSource ? { untrustedSource: inheritedUntrustedSource } : {}),
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        ...(await resolveCreationMetadata(context)),
+    const create = () =>
+      withProjectPlacement(projectRegistry, async () => {
+        const creation = await resolveCreationMetadata(context);
+        const project = await resolveDirectoryProject(
+          normalizedCwd,
+          checkout,
+          creation.background,
+          projectId,
+        );
+        const baseMetadata =
+          checkout.isGit && checkout.isPaseoOwnedWorktree
+            ? await readPaseoWorktreeMetadata(checkout.worktreeRoot ?? normalizedCwd)
+            : null;
+        const checkoutRoot = checkout.worktreeRoot ?? normalizedCwd;
+        const { untrustedSource: inheritedUntrustedSource } = await resolveCheckoutUntrustedSource(
+          checkoutRoot,
+          baseMetadata?.untrustedSource,
+        );
+        const timestamp = new Date().toISOString();
+        const workspace = createPersistedWorkspaceRecord({
+          workspaceId: context?.workspaceId ?? generateWorkspaceId(),
+          projectId: project.projectId,
+          ...initialWorkspacePlacement({ source: "checkout", cwd: normalizedCwd, checkout }),
+          baseBranch: baseMetadata?.baseRef ?? baseMetadata?.baseRefName ?? null,
+          worktreeManagerPluginId: baseMetadata?.worktreeManagerPluginId ?? null,
+          title: title?.trim() || null,
+          metadata: context?.metadata,
+          ...(inheritedUntrustedSource ? { untrustedSource: inheritedUntrustedSource } : {}),
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          ...creation,
+        });
+        await workspaceRegistry.upsert(workspace, {
+          expectsInitialAgent: context?.expectsInitialAgent,
+        });
+        emitWorkspaceCreated(workspace);
+        return workspace;
       });
-      await workspaceRegistry.upsert(workspace, {
-        expectsInitialAgent: context?.expectsInitialAgent,
-      });
-      emitWorkspaceCreated(workspace);
-      return workspace;
-    };
     return deps.withCheckoutLock && checkout.isGit && checkout.isPaseoOwnedWorktree
       ? deps.withCheckoutLock(checkout.worktreeRoot ?? normalizedCwd, create)
       : create();
@@ -307,40 +376,42 @@ export function createWorkspaceProvisioningService(deps: {
   async function createWorkspaceForWorktree(
     input: CreateWorktreeWorkspaceInput,
   ): Promise<PersistedWorkspaceRecord> {
-    const sourceCwd = resolve(input.sourceCwd);
-    const repoRoot = resolve(input.repoRoot);
-    const cwd = resolve(input.cwd);
-    const worktreeRoot = resolve(input.worktreeRoot);
-    const project = await resolveSourceProjectForWorktree({
-      sourceCwd,
-      projectId: input.projectId,
-      repoRoot,
+    return withProjectPlacement(projectRegistry, async () => {
+      const sourceCwd = resolve(input.sourceCwd);
+      const repoRoot = resolve(input.repoRoot);
+      const cwd = resolve(input.cwd);
+      const worktreeRoot = resolve(input.worktreeRoot);
+      const project = await resolveSourceProjectForWorktree({
+        sourceCwd,
+        projectId: input.projectId,
+        repoRoot,
+      });
+      const timestamp = new Date().toISOString();
+      const workspace = createPersistedWorkspaceRecord({
+        workspaceId: input.workspaceId ?? generateWorkspaceId(),
+        projectId: project.projectId,
+        ...initialWorkspacePlacement({
+          source: "created_worktree",
+          cwd,
+          worktreeRoot,
+          branch: input.branch,
+          baseBranch: input.baseBranch,
+          mainRepoRoot: repoRoot,
+        }),
+        worktreeManagerPluginId: input.worktreeManagerPluginId ?? null,
+        title: input.title,
+        metadata: input.metadata,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        ...(input.untrustedSource ? { untrustedSource: input.untrustedSource } : {}),
+        ...(await resolveCreationMetadata(input)),
+      });
+      await workspaceRegistry.upsert(workspace, {
+        expectsInitialAgent: input.expectsInitialAgent,
+      });
+      emitWorkspaceCreated(workspace);
+      return workspace;
     });
-    const timestamp = new Date().toISOString();
-    const workspace = createPersistedWorkspaceRecord({
-      workspaceId: input.workspaceId ?? generateWorkspaceId(),
-      projectId: project.projectId,
-      ...initialWorkspacePlacement({
-        source: "created_worktree",
-        cwd,
-        worktreeRoot,
-        branch: input.branch,
-        baseBranch: input.baseBranch,
-        mainRepoRoot: repoRoot,
-      }),
-      worktreeManagerPluginId: input.worktreeManagerPluginId ?? null,
-      title: input.title,
-      metadata: input.metadata,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      ...(input.untrustedSource ? { untrustedSource: input.untrustedSource } : {}),
-      ...(await resolveCreationMetadata(input)),
-    });
-    await workspaceRegistry.upsert(workspace, {
-      expectsInitialAgent: input.expectsInitialAgent,
-    });
-    emitWorkspaceCreated(workspace);
-    return workspace;
   }
 
   function emitWorkspaceCreated(workspace: PersistedWorkspaceRecord): void {
@@ -601,6 +672,7 @@ export function createWorkspaceProvisioningService(deps: {
     project: PersistedProjectRecord,
     workspaceCwd?: string,
     workspaceCheckout?: Awaited<ReturnType<WorkspaceGitService["getCheckout"]>>,
+    background = true,
   ): Promise<PersistedProjectRecord> {
     const projectCheckout =
       workspaceCwd && workspaceCheckout && areEquivalentPaths(project.rootPath, workspaceCwd)
@@ -614,11 +686,18 @@ export function createWorkspaceProvisioningService(deps: {
       mainRepoRoot: projectCheckout.mainRepoRoot,
       serverId,
     });
-    if (project.kind === kind && project.projectKey === projectKey) return project;
+    const workerOnly = background ? project.workerOnly : false;
+    if (
+      project.kind === kind &&
+      project.projectKey === projectKey &&
+      project.workerOnly === workerOnly
+    )
+      return project;
     const refreshed = {
       ...project,
       kind,
       projectKey,
+      workerOnly,
       updatedAt: new Date().toISOString(),
     };
     await projectRegistry.upsert(refreshed);

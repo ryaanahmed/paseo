@@ -115,6 +115,23 @@ export class WorkspaceArchiveOperations {
     return result;
   }
 
+  async withIdleLanes<T extends { workspaceId: string }>(
+    workspaces: readonly T[],
+    run: (idle: T[]) => Promise<void>,
+  ): Promise<void> {
+    let release!: () => void;
+    const done = new Promise<void>((finish) => (release = finish));
+    const idle = workspaces.filter(
+      ({ workspaceId }) =>
+        !this.archiving.has(workspaceId) && this.settle(workspaceId, () => done) !== null,
+    );
+    try {
+      await run(idle);
+    } finally {
+      release();
+    }
+  }
+
   undo(
     workspaceId: string,
     restore: (input: WorkspaceArchiveUndoInput) => Promise<void>,

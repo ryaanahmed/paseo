@@ -18,6 +18,7 @@ export type BackgroundVisibility = boolean | "workspaces";
 
 interface DiscoverableAgent {
   workspaceId?: string;
+  archivedAt?: string | null;
   internal?: boolean;
   background?: boolean;
 }
@@ -65,7 +66,10 @@ export class AgentDirectory {
     visibility: BackgroundVisibility = false,
   ): Promise<boolean> {
     const workspace = agent.workspaceId ? await this.deps.workspaces.get(agent.workspaceId) : null;
-    return admits(agent, workspace?.background === true, visibility);
+    const hidden =
+      workspace?.background === true ||
+      Boolean(agent.workspaceId && agent.archivedAt && !workspace);
+    return admits(agent, hidden, visibility);
   }
 
   private async appendAncestors(
@@ -124,9 +128,12 @@ export class AgentDirectory {
       ),
     );
     const backgroundWorkspaceIds = new Set<string>();
+    const missingWorkspaceIds = new Set<string>();
     if (visibility !== true) {
       for (const id of workspaceIds) {
-        if ((await this.deps.workspaces.get(id))?.background) backgroundWorkspaceIds.add(id);
+        const workspace = await this.deps.workspaces.get(id);
+        if (workspace?.background) backgroundWorkspaceIds.add(id);
+        if (!workspace) missingWorkspaceIds.add(id);
       }
     }
     const matches = (
@@ -135,7 +142,11 @@ export class AgentDirectory {
       (filter?.includeArchived || !agent.archivedAt) &&
       admits(
         agent,
-        agent.workspaceId !== undefined && backgroundWorkspaceIds.has(agent.workspaceId),
+        agent.workspaceId !== undefined &&
+          (backgroundWorkspaceIds.has(agent.workspaceId) ||
+            // Retention can detach a finished background workspace from history.
+            // Keep its archived agents available in inclusive history.
+            Boolean(agent.archivedAt && missingWorkspaceIds.has(agent.workspaceId))),
         visibility,
       ) &&
       labels.every(([key, value]) => agent.labels?.[key] === value);

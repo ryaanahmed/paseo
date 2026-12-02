@@ -92,6 +92,25 @@ test("includes applies the same visibility to a single agent", async () => {
   expect(await directory.includes(inBackgroundWorkspace, "workspaces")).toBe(true);
 });
 
+test("archived agents with a retired workspace remain discoverable in inclusive history", async () => {
+  const agent = {
+    id: "archived-worker",
+    provider: "codex",
+    cwd: home,
+    workspaceId: "retired",
+    createdAt: NOW,
+    updatedAt: NOW,
+    archivedAt: NOW,
+  };
+  await storage.upsert(agent);
+  const defaults = await directory.list({ includeArchived: true });
+  const inclusive = await directory.list({ includeArchived: true, includeBackground: true });
+  expect(defaults.some((snapshot) => snapshot.id === agent.id)).toBe(false);
+  expect(inclusive.find((snapshot) => snapshot.id === agent.id)?.workspaceId).toBe("retired");
+  expect(await directory.includes(agent)).toBe(false);
+  expect(await directory.includes(agent, true)).toBe(true);
+});
+
 test("prompt recency ignores background agents", async () => {
   const base = {
     provider: "codex",
