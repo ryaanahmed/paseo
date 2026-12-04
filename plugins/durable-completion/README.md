@@ -14,12 +14,16 @@ registry leaves it disabled by default.
 1. Allocate a stable client message ID and a unique watch ID.
 2. Register `completion.watch` through the plugin RPC API, supplying `id`,
    `agentId`, `clientMessageId`, `recipientId`, and `requireParentOwnership`.
+   An optional `note` of at most 2000 characters is delivered as the line
+   after the notification's opening.
 3. Submit the worker prompt with that exact client message ID.
 4. Query `completion.get` with the watch ID to inspect notification delivery.
 5. Use `completion.cancel` to retire a watch whose submission was abandoned.
 
 Register before submitting, so fast completion cannot outrun the subscription.
-Re-registering the same watch is idempotent; changed identity is rejected. Use a
+Re-registering the same watch is idempotent; changed identity is rejected. The
+note is not identity: a re-registration keeps the note the watch first stored,
+so a delivery replayed after restart sends the same body. Use a
 new watch and submission ID for a new assignment. At most 256 watches can await
 delivery per installation. Public APIs operate against the selected daemon;
 execution IDs must be resolved on that same host.

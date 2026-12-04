@@ -8,6 +8,8 @@ export const WatchInput = z.object({
   clientMessageId: identity,
   recipientId: identity,
   requireParentOwnership: z.boolean().default(false),
+  // A line the caller supplies for the recipient, placed after the opening.
+  note: z.string().min(1).max(2000).optional(),
 });
 export const WatchRecord = WatchInput.extend({
   deliveryId: z.string(),

@@ -208,3 +208,30 @@ it("blocks a recipient archived between inspection and submission", async () => 
   await test.tick();
   expect(test.store.get(request.id)?.state).toBe("blocked");
 });
+
+it("places the caller's note after the opening and keeps it across re-registration", async () => {
+  const test = await scenario();
+  const note =
+    "Plan row: docs/plans/x.md#S1. Write this result into that row before anything else: status, what is live, what is unseen.";
+  const withNote = { ...request, id: "noted" };
+  await test.store.watch({ ...withNote, note });
+  await test.store.watch({ ...withNote, note: "a different note" });
+  await test.store.watch(withNote);
+  await test.tick();
+  const record = test.store.get(withNote.id)!;
+  expect(record.state).toBe("delivered");
+  const lines = notification(record).split("\n");
+  expect(lines).toHaveLength(3);
+  expect(lines[0]).toBe(
+    "Execution outcome; apply your workspace's acceptance rules. Query the exact execution for evidence.",
+  );
+  expect(lines[1]).toBe(note);
+  expect(JSON.parse(lines[2]!)).toMatchObject({ agentId: "child", status: "completed" });
+});
+
+it("leaves a watch without a note unchanged", async () => {
+  const test = await scenario();
+  await test.tick();
+  const text = notification(test.store.get(request.id)!);
+  expect(text.split("\n")).toHaveLength(2);
+});

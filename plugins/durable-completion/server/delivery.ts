@@ -12,7 +12,12 @@ export function notification(record: Watch): string {
     clientMessageId: record.clientMessageId,
     ...record.outcome,
   };
-  return `Execution outcome; apply your workspace's acceptance rules. Query the exact execution for evidence.\n${JSON.stringify(metadata)}`;
+  const lines = [
+    "Execution outcome; apply your workspace's acceptance rules. Query the exact execution for evidence.",
+  ];
+  if (record.note) lines.push(record.note);
+  lines.push(JSON.stringify(metadata));
+  return lines.join("\n");
 }
 
 export async function deliverPending(

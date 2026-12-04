@@ -29,7 +29,11 @@ export class CompletionStore {
     if (request.agentId === request.recipientId) throw new Error("completion_self_notification");
     const previous = this.get(request.id);
     if (previous) {
-      if (JSON.stringify(WatchInput.parse(previous)) !== JSON.stringify(request)) {
+      // The note is message text, not identity. A watch keeps the note it was
+      // first registered with, so its delivery body never changes.
+      const { note: _previousNote, ...previousIdentity } = WatchInput.parse(previous);
+      const { note: _requestNote, ...requestIdentity } = request;
+      if (JSON.stringify(previousIdentity) !== JSON.stringify(requestIdentity)) {
         throw new Error("completion_watch_conflict");
       }
       return previous;
