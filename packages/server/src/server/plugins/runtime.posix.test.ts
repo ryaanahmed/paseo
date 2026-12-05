@@ -1569,6 +1569,60 @@ export default function contribute(server: { registerProvider(provider: Provider
     }
   });
 
+  it("logs the plugin, method and elapsed time when an invoke times out", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const directory = await createPlugin(
+        "stalled-invoke",
+        `export default function contribute(plugin: unknown) { void plugin; return () => undefined; }`,
+      );
+      const child = createReloadChild("stalled-invoke", [], ["stall", "echo"]);
+      const originalSend = child.send.bind(child);
+      child.send = (message, callback) => {
+        const request = message as { type: string; requestId?: string; method?: string };
+        if (request.type !== "invoke") return originalSend(message, callback);
+        callback?.(null);
+        // "stall" never answers; "echo" answers at once.
+        if (request.method === "echo") {
+          queueMicrotask(() =>
+            child.emitMessage({ type: "result", requestId: request.requestId, output: "ok" }),
+          );
+        }
+        return true;
+      };
+      const lines: Array<Record<string, unknown>> = [];
+      const logger = pino(
+        { level: "warn" },
+        { write: (line: string) => lines.push(JSON.parse(line) as Record<string, unknown>) },
+      );
+      const runtime = createTestRuntime({ spawnChild: () => child }, logger);
+      await runtime.startPlugin("stalled-invoke", directory);
+
+      await expect(runtime.invoke("stalled-invoke", "echo", { secret: "input" })).resolves.toBe(
+        "ok",
+      );
+      const stalled = runtime
+        .invoke("stalled-invoke", "stall", { secret: "input" })
+        .catch((error: Error) => error);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(stalled).resolves.toMatchObject({
+        message: "Plugin RPC timed out: stalled-invoke.invoke",
+      });
+
+      const timeouts = lines.filter((line) => line.msg === "Plugin request timed out");
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]).toMatchObject({
+        pluginId: "stalled-invoke",
+        requestType: "invoke",
+        method: "stall",
+        elapsedMs: 30_000,
+      });
+      expect(JSON.stringify(timeouts[0])).not.toContain("secret");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("escalates a plugin that ignores graceful shutdown from TERM to KILL", async () => {
     vi.useFakeTimers();
     try {

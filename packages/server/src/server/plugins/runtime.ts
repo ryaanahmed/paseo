@@ -1104,6 +1104,7 @@ export class PluginRuntime {
     if (!child) throw new Error(`Plugin ${pluginId} has no server entry`);
     const requestId = message.requestId;
     signal?.throwIfAborted();
+    const startedAt = Date.now();
     return new Promise((resolve, reject) => {
       const cancel = () => {
         clearTimeout(timeout);
@@ -1145,6 +1146,17 @@ export class PluginRuntime {
                 );
               if (message.type === "tunnel.status")
                 void send(child, { type: "tunnel.status.cancel", requestId }).catch(() => {});
+              // Name the contributed method so a slow plugin handler can be found.
+              // Input and output stay out of the log.
+              this.logger.warn(
+                {
+                  pluginId,
+                  requestType: message.type,
+                  ...(message.type === "invoke" ? { method: message.method } : {}),
+                  elapsedMs: Date.now() - startedAt,
+                },
+                "Plugin request timed out",
+              );
               reject(new Error(`Plugin RPC timed out: ${pluginId}.${message.type}`));
             }, timeoutMs);
       signal?.addEventListener("abort", cancel, { once: true });
