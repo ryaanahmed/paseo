@@ -44,6 +44,14 @@ function hasParentAgent(labels: Record<string, string> | undefined, agentId: str
   return typeof parentAgentId === "string" && parentAgentId.trim() === agentId;
 }
 
+// Idle is an admission hint, never evidence that the source completed. A
+// recipient whose own last turn failed stays in error until something runs
+// it, and it takes a keyed send like an idle one; waiting for idle would
+// hold the notice until something else woke it.
+function takesKeyedSend(status: string): boolean {
+  return status === "idle" || status === "error";
+}
+
 async function deliverOne(
   store: CompletionStore,
   paseo: Paseo,
@@ -82,8 +90,7 @@ async function deliverOne(
     await store.save({ ...ready, state: "blocked", errorCode: "parent_ownership_changed" });
     return;
   }
-  // Idle is an admission hint, never evidence that the source completed.
-  if (snapshot.status !== "idle" || signal.aborted) return;
+  if (!takesKeyedSend(snapshot.status) || signal.aborted) return;
   const delivering = await store.save({ ...ready, state: "delivering", errorCode: undefined });
   if (signal.aborted) return;
   try {

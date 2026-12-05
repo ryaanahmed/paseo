@@ -35,7 +35,10 @@ An absent record does not establish that submission was safe to repeat.
 ## Delivery and recovery
 
 A subscription remains pending while its execution is starting/running, or
-while its recipient is busy. Explicit completed, failed and canceled outcomes
+while its recipient is busy. A recipient is admitted when it is idle or in
+error: one whose own last turn failed stays in error until a message runs it,
+so the notice is that message. A closed or initializing recipient waits.
+Explicit completed, failed and canceled outcomes
 produce a small notification with delivery, agent, submission, execution and
 turn IDs. The plugin never requests a transcript or copies a final answer.
 Permission pauses do not settle an execution. Delivery never registers a

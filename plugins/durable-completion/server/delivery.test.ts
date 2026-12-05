@@ -128,6 +128,22 @@ it("waits for a busy recipient and does not discard its terminal evidence", asyn
   expect(test.send).toHaveBeenCalledTimes(1);
 });
 
+it("delivers to a recipient in error, whose failed turn left it waiting for a message", async () => {
+  const test = await scenario();
+  test.state.recipientStatus = "error";
+  await test.tick();
+  expect(test.store.get(request.id)?.state).toBe("delivered");
+  expect(test.send).toHaveBeenCalledTimes(1);
+});
+
+it.each(["initializing", "closed"])("waits for a %s recipient", async (status) => {
+  const test = await scenario();
+  test.state.recipientStatus = status;
+  await test.tick();
+  expect(test.store.get(request.id)?.state).toBe("pending");
+  expect(test.send).not.toHaveBeenCalled();
+});
+
 it.each(["archive", "detach"])(
   "blocks %s without resurrecting or transferring ownership",
   async (kind) => {
