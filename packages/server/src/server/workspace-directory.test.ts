@@ -16,7 +16,10 @@ import { describe, expect, test } from "vitest";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import type { AgentSnapshotPayload, WorkspaceDescriptorPayload } from "./messages.js";
-import { WorkspaceDirectory } from "./workspace-directory.js";
+import {
+  DISCOVERY_DIRECTORY_CHECK_CONCURRENCY,
+  WorkspaceDirectory,
+} from "./workspace-directory.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import type { ProviderSubagentWorkspaceActivity } from "./workspace-directory.js";
@@ -805,6 +808,90 @@ describe("WorkspaceDirectory empty projects", () => {
       filter: { query: "wks_missing", includeBackground: true },
     });
     expect(lookup.entries.map(({ id }) => id)).toEqual(["wks_missing"]);
+  });
+
+  test("lists background-only projects that keep a directory, checking each directory once", async () => {
+    const background = (input: {
+      workspaceId: string;
+      projectId: string;
+      cwd: string;
+      archivedAt?: string;
+    }) =>
+      createPersistedWorkspaceRecord({
+        ...input,
+        kind: "directory",
+        displayName: input.workspaceId,
+        createdAt: NOW,
+        updatedAt: NOW,
+        background: true,
+      });
+    const checked: string[] = [];
+    const directory = makeDirectory({
+      projects: [
+        project({ projectId: "kept" }),
+        project({ projectId: "shares-gone" }),
+        project({ projectId: "all-gone" }),
+      ],
+      workspaces: [
+        background({ workspaceId: "w1", projectId: "kept", cwd: "/gone/shared" }),
+        background({ workspaceId: "w2", projectId: "shares-gone", cwd: "/gone/shared" }),
+        background({ workspaceId: "w3", projectId: "kept", cwd: "/present/kept" }),
+        background({ workspaceId: "w4", projectId: "kept", cwd: "/present/kept-second" }),
+        background({ workspaceId: "w5", projectId: "all-gone", cwd: "/gone/all" }),
+        background({
+          workspaceId: "w6",
+          projectId: "all-gone",
+          cwd: "/present/archived",
+          archivedAt: NOW,
+        }),
+      ],
+      isWorkspaceDirectoryPresent: async (cwd) => {
+        checked.push(cwd);
+        return cwd.startsWith("/present/");
+      },
+    });
+
+    expect((await directory.listDiscoveryProjects()).map((p) => p.projectId)).toEqual(["kept"]);
+    // The shared directory is checked once, "kept" stops at its first present
+    // directory, and the archived workspace is never considered.
+    expect(checked.sort()).toEqual(["/gone/all", "/gone/shared", "/present/kept"]);
+  });
+
+  test("checks background-only projects a bounded number at a time", async () => {
+    const projectCount = DISCOVERY_DIRECTORY_CHECK_CONCURRENCY * 3;
+    const projects = Array.from({ length: projectCount }, (_, index) =>
+      project({ projectId: `p${index}` }),
+    );
+    const workspaces = projects.map(({ projectId }) =>
+      createPersistedWorkspaceRecord({
+        workspaceId: `w-${projectId}`,
+        projectId,
+        cwd: `/workspace/${projectId}`,
+        kind: "directory",
+        displayName: projectId,
+        createdAt: NOW,
+        updatedAt: NOW,
+        background: true,
+      }),
+    );
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const directory = makeDirectory({
+      projects,
+      workspaces,
+      isWorkspaceDirectoryPresent: async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setImmediate(resolve));
+        inFlight -= 1;
+        return true;
+      },
+    });
+
+    expect((await directory.listDiscoveryProjects()).map((p) => p.projectId)).toEqual(
+      projects.map((p) => p.projectId),
+    );
+    expect(maxInFlight).toBe(DISCOVERY_DIRECTORY_CHECK_CONCURRENCY);
   });
 
   test("reports a project as empty by its workspace history, archived ones included", async () => {

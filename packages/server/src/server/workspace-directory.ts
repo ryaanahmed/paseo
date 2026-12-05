@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import pLimit from "p-limit";
 import type pino from "pino";
 import type {
   AgentSnapshotPayload,
@@ -21,6 +22,10 @@ import {
   type TerminalActivity,
 } from "@getpaseo/protocol/terminal-activity";
 import type { ProviderSubagentDescriptor } from "./agent/provider-subagents/store.js";
+
+// Directory checks in flight at once while a project list decides which
+// background-only projects still have a workspace on disk.
+export const DISCOVERY_DIRECTORY_CHECK_CONCURRENCY = 16;
 
 const FETCH_WORKSPACES_SORT_KEYS = [
   "status_priority",
@@ -682,6 +687,8 @@ export class WorkspaceDirectory {
     );
     // The stock app joins workspace entries to the project snapshot. Keep the
     // parent of each listed background workspace so Show Background still works.
+    // Group the workspaces that could reveal each hidden project, in registry order.
+    const revealingWorkspaces = new Map<string, PersistedWorkspaceRecord[]>();
     for (const workspace of workspaces) {
       if (
         workspace.archivedAt ||
@@ -689,10 +696,37 @@ export class WorkspaceDirectory {
         this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId)
       )
         continue;
-      if (await this.matchesFetchAvailability(workspace, undefined)) {
-        hiddenProjects.delete(workspace.projectId);
-      }
+      const projectWorkspaces = revealingWorkspaces.get(workspace.projectId);
+      if (projectWorkspaces) projectWorkspaces.push(workspace);
+      else revealingWorkspaces.set(workspace.projectId, [workspace]);
     }
+
+    // Each project stops at its first present workspace. Projects are checked a
+    // bounded number at a time, and a directory shared by several retained
+    // records is checked once per request.
+    const availabilityByCwd = new Map<string, Promise<boolean>>();
+    const isAvailable = (workspace: PersistedWorkspaceRecord): Promise<boolean> => {
+      if (!workspace.background) return this.matchesFetchAvailability(workspace, undefined);
+      let available = availabilityByCwd.get(workspace.cwd);
+      if (!available) {
+        available = this.matchesFetchAvailability(workspace, undefined);
+        availabilityByCwd.set(workspace.cwd, available);
+      }
+      return available;
+    };
+    const limit = pLimit(DISCOVERY_DIRECTORY_CHECK_CONCURRENCY);
+    await Promise.all(
+      Array.from(revealingWorkspaces, ([projectId, projectWorkspaces]) =>
+        limit(async () => {
+          for (const workspace of projectWorkspaces) {
+            if (await isAvailable(workspace)) {
+              hiddenProjects.delete(projectId);
+              return;
+            }
+          }
+        }),
+      ),
+    );
     return candidates.filter((project) => !hiddenProjects.has(project.projectId));
   }
 
