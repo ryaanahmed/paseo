@@ -63,6 +63,28 @@ only as a running record after daemon restart is also `unknown`; idle status
 cannot repair missing provider evidence. Query/storage failures stay pending
 with a bounded error code. These limitations are visible through `completion.get`.
 
+## Batched returns
+
+A completed outcome is held for its recipient instead of sent. The recipient's
+held notices go out as one message ten minutes after the first was held
+(`RETURN_BATCH_MINUTES` in `server/delivery.ts`), or at once when no other watch
+for that recipient still awaits an outcome. A batch of one is the single
+notification above, with the same body and key. A larger batch opens with its
+count, then each member's own notification in the order held under a
+`--- Notice <n> of <count>` line. Failed and canceled outcomes are never held.
+
+Each held record stores `heldAt`, so a held batch survives restart and one
+already past its window goes out on the first pass. Delivery state stays per
+watch: every member reads `delivered` once its batch is admitted. A batch
+refused as busy returns to the hold; one interrupted by shutdown is rebuilt
+from the stored hold times and sent again with the same key and body, so the
+native receipt deduplicates it. Uncertain admission leaves every member
+`unknown`, as for a single notification.
+
+While `return-batch.off` exists in the plugin's data directory, nothing new is
+held and a batch already held goes out at once. The file is read on every pass
+and needs no reload.
+
 ## Workspace adoption
 
 Enable one notification owner per assignment. Disable the former terminal

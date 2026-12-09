@@ -22,6 +22,10 @@ export const WatchRecord = WatchInput.extend({
     })
     .optional(),
   errorCode: z.string().optional(),
+  // When this completion was first held for its recipient's batch. Every
+  // later hold for the same recipient is stamped later still, so the stamps
+  // order a batch and bound its window across a restart.
+  heldAt: z.string().optional(),
 });
 export type Watch = z.infer<typeof WatchRecord>;
 export type WatchRequest = z.infer<typeof WatchInput>;

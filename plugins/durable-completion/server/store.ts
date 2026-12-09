@@ -7,7 +7,7 @@ export class CompletionStore {
   private readonly records = new Map<string, Watch>();
   private loaded: Promise<void> | undefined;
 
-  constructor(private readonly directory: string) {}
+  constructor(readonly directory: string) {}
 
   async initialize(): Promise<void> {
     this.loaded ??= this.load();
@@ -16,6 +16,10 @@ export class CompletionStore {
 
   get(id: string): Watch | null {
     return this.records.get(id) ?? null;
+  }
+
+  all(): Watch[] {
+    return [...this.records.values()];
   }
 
   pending(): Watch[] {
