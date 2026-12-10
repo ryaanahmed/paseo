@@ -1,5 +1,6 @@
 import type { Command } from "commander";
 import type { ListResult } from "../../output/index.js";
+import type { DaemonTarget } from "../../utils/daemon-target.js";
 import {
   createScheduleInspectRows,
   createScheduleInspectSchema,
@@ -7,29 +8,34 @@ import {
 } from "./schema.js";
 import {
   connectScheduleClient,
+  requireSchedule,
   toScheduleCommandError,
   type ScheduleCommandOptions,
 } from "./shared.js";
+import type { ScheduleDaemonClient } from "./types.js";
 
 export async function runInspectCommand(
   id: string,
   options: ScheduleCommandOptions,
   _command: Command,
 ): Promise<ListResult<ScheduleInspectRow>> {
-  const { client } = await connectScheduleClient(options.daemonTarget);
+  return runInspectCommandWithDeps(id, options, connectScheduleClient);
+}
+
+export async function runInspectCommandWithDeps(
+  id: string,
+  options: ScheduleCommandOptions,
+  connect: (
+    target: DaemonTarget,
+  ) => Promise<{ client: Pick<ScheduleDaemonClient, "scheduleInspect" | "close"> }>,
+): Promise<ListResult<ScheduleInspectRow>> {
+  const { client } = await connect(options.daemonTarget);
   try {
-    const payload = await client.scheduleInspect({ id });
-    if (payload.error || !payload.schedule) {
-      throw new Error(payload.error ?? `Schedule not found: ${id}`);
-    }
-    if (payload.schedule.target.type !== "new-agent") {
-      throw new Error(`Schedule not found: ${id}`);
-    }
-    const rows = createScheduleInspectRows(payload.schedule);
+    const schedule = await requireSchedule(client, id);
     return {
       type: "list",
-      data: rows,
-      schema: createScheduleInspectSchema(payload.schedule),
+      data: createScheduleInspectRows(schedule),
+      schema: createScheduleInspectSchema(schedule),
     };
   } catch (error) {
     throw toScheduleCommandError("SCHEDULE_INSPECT_FAILED", "inspect schedule", error);

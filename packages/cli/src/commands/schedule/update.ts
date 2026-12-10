@@ -1,5 +1,6 @@
 import type { Command } from "commander";
-import type { ListResult } from "../../output/index.js";
+import type { CommandError, ListResult } from "../../output/index.js";
+import type { DaemonTarget } from "../../utils/daemon-target.js";
 import {
   createScheduleInspectRows,
   createScheduleInspectSchema,
@@ -8,10 +9,11 @@ import {
 import {
   connectScheduleClient,
   parseScheduleUpdateInput,
-  requireNewAgentSchedule,
+  requireSchedule,
   toScheduleCommandError,
   type ScheduleCommandOptions,
 } from "./shared.js";
+import type { ScheduleDaemonClient } from "./types.js";
 
 export interface ScheduleUpdateOptions extends ScheduleCommandOptions {
   every?: string;
@@ -33,7 +35,17 @@ export async function runUpdateCommand(
   options: ScheduleUpdateOptions,
   _command: Command,
 ): Promise<ListResult<ScheduleInspectRow>> {
-  const input = parseScheduleUpdateInput({
+  return runUpdateCommandWithDeps(id, options, connectScheduleClient);
+}
+
+export async function runUpdateCommandWithDeps(
+  id: string,
+  options: ScheduleUpdateOptions,
+  connect: (target: DaemonTarget) => Promise<{
+    client: Pick<ScheduleDaemonClient, "scheduleInspect" | "scheduleUpdate" | "close">;
+  }>,
+): Promise<ListResult<ScheduleInspectRow>> {
+  const updateOptions = {
     id,
     every: options.every,
     cron: options.cron,
@@ -49,11 +61,27 @@ export async function runUpdateCommand(
     expiresIn: options.expiresIn === false ? undefined : options.expiresIn,
     clearMaxRuns: options.maxRuns === false,
     clearExpires: options.expiresIn === false,
-  });
-  const { client } = await connectScheduleClient(options.daemonTarget);
+  };
+  const hasNewAgentOptions =
+    options.provider !== undefined ||
+    options.model !== undefined ||
+    options.mode !== undefined ||
+    options.cwd !== undefined ||
+    options.archiveOnFinish !== undefined;
+  // Check the target before parsing flags that configure a new agent.
+  const input = hasNewAgentOptions ? undefined : parseScheduleUpdateInput(updateOptions);
+
+  const { client } = await connect(options.daemonTarget);
   try {
-    await requireNewAgentSchedule(client, id);
-    const payload = await client.scheduleUpdate(input);
+    const schedule = await requireSchedule(client, id.trim());
+    if (hasNewAgentOptions && schedule.target.type !== "new-agent") {
+      throw {
+        code: "INVALID_TARGET",
+        message:
+          "--provider, --model, --mode, --cwd, --archive-on-finish, and --no-archive-on-finish can only be used with a new-agent target",
+      } satisfies CommandError;
+    }
+    const payload = await client.scheduleUpdate(input ?? parseScheduleUpdateInput(updateOptions));
     if (payload.error || !payload.schedule) {
       throw new Error(payload.error ?? `Failed to update schedule: ${id}`);
     }

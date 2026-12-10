@@ -3,7 +3,7 @@ import type { SingleResult } from "../../output/index.js";
 import { scheduleSchema } from "./schema.js";
 import {
   connectScheduleClient,
-  requireNewAgentSchedule,
+  requireSchedule,
   toScheduleCommandError,
   toScheduleRow,
   type ScheduleCommandOptions,
@@ -17,7 +17,7 @@ export async function runResumeCommand(
 ): Promise<SingleResult<ScheduleRow>> {
   const { client } = await connectScheduleClient(options.daemonTarget);
   try {
-    await requireNewAgentSchedule(client, id);
+    await requireSchedule(client, id);
     const payload = await client.scheduleResume({ id });
     if (payload.error || !payload.schedule) {
       throw new Error(payload.error ?? `Failed to resume schedule: ${id}`);

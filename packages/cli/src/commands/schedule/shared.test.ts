@@ -2,11 +2,14 @@ import { describe, expect, test, vi } from "vitest";
 
 import { selectDaemonTarget } from "../../utils/daemon-target.js";
 
+import { runInspectCommandWithDeps } from "./inspect.js";
 import {
   compileEveryPresetToCron,
   parseScheduleCreateInput,
   parseScheduleUpdateInput,
 } from "./shared.js";
+import type { ScheduleDaemonClient, ScheduleRecord } from "./types.js";
+import { runUpdateCommandWithDeps } from "./update.js";
 
 const baseOptions = {
   daemonTarget: selectDaemonTarget({ home: process.cwd() }, {}),
@@ -21,6 +24,82 @@ const baseCron = {
   cron: "0 9 * * *",
   provider: "claude",
 };
+
+describe("commands for schedules targeting an existing agent", () => {
+  const schedule: ScheduleRecord = {
+    id: "32d6b2de-example",
+    name: "Heartbeat",
+    prompt: "Check in",
+    cadence: { type: "cron", expression: "*/5 * * * *" },
+    target: { type: "agent", agentId: "00000000-0000-4000-8000-000000000001" },
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    nextRunAt: "2026-01-01T00:05:00.000Z",
+    lastRunAt: null,
+    pausedAt: null,
+    expiresAt: null,
+    maxRuns: null,
+    runs: [],
+  };
+  const options = { daemonTarget: baseOptions.daemonTarget };
+
+  function createClient() {
+    const client = {
+      scheduleInspect: vi.fn<ScheduleDaemonClient["scheduleInspect"]>().mockResolvedValue({
+        requestId: "inspect",
+        schedule,
+        error: null,
+      }),
+      scheduleUpdate: vi.fn<ScheduleDaemonClient["scheduleUpdate"]>().mockResolvedValue({
+        requestId: "update",
+        schedule: { ...schedule, maxRuns: 10 },
+        error: null,
+      }),
+      close: async () => {},
+    };
+    return { client, connect: async () => ({ client }) };
+  }
+
+  test("inspect renders the agent target", async () => {
+    const { client, connect } = createClient();
+    const result = await runInspectCommandWithDeps("32d6b2de", options, connect);
+
+    expect(client.scheduleInspect).toHaveBeenCalledWith({ id: "32d6b2de" });
+    expect(result.data).toContainEqual({ key: "Target", value: "agent:0000000" });
+  });
+
+  test("update sends the schedule patch and renders the updated record", async () => {
+    const { client, connect } = createClient();
+    const result = await runUpdateCommandWithDeps(
+      "32d6b2de",
+      { ...options, maxRuns: "10" },
+      connect,
+    );
+
+    expect(client.scheduleUpdate).toHaveBeenCalledExactlyOnceWith({ id: "32d6b2de", maxRuns: 10 });
+    expect(result.data).toContainEqual({ key: "MaxRuns", value: "10" });
+    expect(result.data).toContainEqual({ key: "Target", value: "agent:0000000" });
+  });
+
+  test.each([
+    ["--provider", { provider: "codex" }],
+    ["--model", { model: "gpt-5" }],
+    ["--mode", { mode: "" }],
+    ["--cwd", { cwd: "/project" }],
+    ["--archive-on-finish", { archiveOnFinish: true }],
+    ["--no-archive-on-finish", { archiveOnFinish: false }],
+  ])("rejects %s before sending an update", async (flag, newAgentOptions) => {
+    const { client, connect } = createClient();
+    await expect(
+      runUpdateCommandWithDeps("32d6b2de", { ...options, ...newAgentOptions }, connect),
+    ).rejects.toMatchObject({
+      code: "INVALID_TARGET",
+      message: expect.stringContaining(flag),
+    });
+    expect(client.scheduleUpdate).not.toHaveBeenCalled();
+  });
+});
 
 describe("parseScheduleCreateInput cwd/host validation", () => {
   test("no host, no cwd → defaults to process.cwd()", () => {
